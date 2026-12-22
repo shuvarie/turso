@@ -1,31 +1,20 @@
-#[cfg(feature = "conn_raw_api")]
 use crate::alloc::TryClone;
-use crate::connection_hooks::{ConnectionContext, ConnectionHooks, SavepointMemo};
 use crate::error::io_error;
-use crate::incremental::view::TransactionChanges;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_points::{FailureInjector, YieldInjector};
-use crate::namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
-use crate::schema::ident::Ident;
-use crate::security::roles::RoleId;
-use crate::state_machine::StateMachine;
-use crate::statement::{SqlText, StatementOrigin};
-use crate::storage::{checksum::CHECKSUM_REQUIRED_RESERVED_BYTES, pager::SavepointResult};
+use crate::statement::StatementOrigin;
+use crate::storage::{journal_mode, pager::SavepointResult};
 use crate::sync::{
     atomic::{
-        AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering,
+        AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU16, AtomicU64, AtomicU8, Ordering,
     },
     Arc, Mutex, RwLock,
 };
-use crate::translate::catalog::{namespace_usage_denied, role_may_use_namespace};
-use crate::types::IOResult;
+use crate::types::IOResultOr;
 #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
 use crate::types::{WalFrameInfo, WalState};
 #[cfg(feature = "fs")]
 use crate::util::{OpenMode, OpenOptions};
-use crate::vdbe::builder::ProgramBuilder;
-use crate::vdbe::insn::{DeferredFkCounter, Insn};
-use crate::vdbe::MvccCommitStateMachine;
 #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
 use crate::Page;
 use crate::{
@@ -33,24 +22,21 @@ use crate::{
     io::{MemoryIO, IO},
     progress::{ProgressHandler, ProgressHandlerCallback},
     translate,
-    translate::collate::TextCollation,
+    translate::collate::CollationSeq,
     util::IOExt,
-    vdbe, AtomicSyncMode, AtomicTempStore, BusyHandler, BusyHandlerCallback,
-    CaptureDataChangesInfo, CheckpointMode, CheckpointResult, CipherMode, Cmd, Completion,
-    ConnectOpts, ConnectionMetrics, Database, DatabaseCatalog, DatabaseOpts, Duration,
-    EncryptionKey, IndexMethod, LimboError, MvStore, OpenFlags, PageSize, Pager, Program,
-    QueryMode, Result, Schema, Statement, SyncMode, TransactionMode, Trigger, Value, VirtualTable,
-    WalAutoActions, WallClockInstant,
+    vdbe, AllViewsTxState, AtomicCipherMode, AtomicSyncMode, AtomicTempStore, BusyHandler,
+    BusyHandlerCallback, CaptureDataChangesInfo, CheckpointMode, CheckpointResult, CipherMode, Cmd,
+    Completion, ConnectionMetrics, Database, DatabaseCatalog, DatabaseOpts, Duration,
+    EncryptionKey, EncryptionOpts, IOResult, IndexMethod, LimboError, MvStore, OpenFlags, PageSize,
+    Pager, Program, QueryMode, QueryRunner, Result, Schema, Statement, SyncMode, TransactionMode,
+    Trigger, Value, VirtualTable, WalAutoActions,
 };
 use crate::{is_memory_like, turso_assert};
 use crate::{MAIN_DB_ID, TEMP_DB_ID};
 use arc_swap::ArcSwap;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use smallvec::SmallVec;
-use std::any::Any;
-use std::borrow::Cow;
-
-use crate::security::roles::SessionRole;
+use std::cmp::Ordering as CmpOrdering;
 use std::fmt::Display;
 use std::ops::Deref;
 #[cfg(feature = "simulator")]
@@ -59,9 +45,6 @@ use std::path::Path;
 use tempfile::TempDir;
 use tracing::{instrument, Level};
 use turso_macros::{turso_assert_ne, AtomicEnum};
-
-mod reparse;
-pub use reparse::{ReparseSchemaInner, ReparseSchemaState};
 
 #[cfg(feature = "simulator")]
 fn db_identity_for_testing(db_path: &Path) -> Result<(u32, u32)> {
@@ -81,7 +64,7 @@ fn db_identity_for_testing(db_path: &Path) -> Result<(u32, u32)> {
 }
 
 #[derive(Clone, AtomicEnum, Copy, PartialEq, Eq, Debug)]
-pub enum TransactionState {
+pub(crate) enum TransactionState {
     Write {
         schema_did_change: bool,
     },
@@ -92,20 +75,7 @@ pub enum TransactionState {
     PendingUpgrade {
         has_read_txn: bool,
     },
-    Pending {
-        concurrent: bool,
-    },
     None,
-}
-
-impl TransactionState {
-    pub(crate) fn no_btree_tx_open(&self) -> bool {
-        matches!(self, Self::None | Self::Pending { .. })
-    }
-
-    fn is_pending_concurrent(&self) -> bool {
-        matches!(self, Self::Pending { concurrent: true })
-    }
 }
 
 pub(crate) struct TempDatabase {
@@ -125,22 +95,20 @@ pub(crate) struct TempDatabase {
 /// boundaries, and `schema_did_change` is flipped from inside `SetCookie`.
 pub(crate) struct TempDbContext {
     /// Per-connection temp database (`TEMP_DB_ID`/schema `temp`).
-    /// Lazily initialized on first temp DDL. Boxed, because most
-    /// connections make no temp database, and each connection keeps this
-    /// field.
-    pub(crate) database: RwLock<Option<Box<TempDatabase>>>,
+    /// Lazily initialized on first temp DDL.
+    pub(crate) database: RwLock<Option<TempDatabase>>,
     /// Last committed snapshot of `database.read().as_ref().unwrap().db.schema`.
     /// Updated on successful commit and consulted on full-txn rollback
     /// to restore the in-memory temp schema (there is no shared
     /// `Database::schema` for temp the way main has). `None` until the
     /// first temp DDL is committed; a rollback with `None` resets the
     /// temp schema to empty.
-    committed_schema: RwLock<Option<Arc<Schema>>>,
+    pub(crate) committed_schema: RwLock<Option<Arc<Schema>>>,
     /// Set by `SetCookie` when a temp DDL runs; read by commit/rollback
     /// to decide whether to snapshot/restore. Cleared on transaction
     /// end. Mirrors the `schema_did_change` field inside
     /// `TransactionState::Write` for the main DB.
-    schema_did_change: AtomicBool,
+    pub(crate) schema_did_change: AtomicBool,
 }
 
 impl TempDbContext {
@@ -153,27 +121,11 @@ impl TempDbContext {
     }
 }
 
-/// The foreign key violations that a transaction counts until COMMIT, one
-/// count for each [DeferredFkCounter]. Savepoints and statements keep a copy
-/// and give it back when they roll back.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct DeferredFkViolations {
-    deferred_keys: isize,
-    immediate_keys: isize,
-}
-
-impl DeferredFkViolations {
-    /// The number of violations that make COMMIT fail.
-    pub(crate) fn total(self) -> isize {
-        self.deferred_keys + self.immediate_keys
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct NamedSavepointFrame {
     pub(crate) name: String,
     pub(crate) starts_transaction: bool,
-    pub(crate) deferred_fk_violations: DeferredFkViolations,
+    pub(crate) deferred_fk_violations: isize,
     /// Snapshot of `conn.schema` taken at SAVEPOINT begin. Used by
     /// ROLLBACK TO to restore the in-memory main schema without re-
     /// reading sqlite_schema from disk — disk reparse from inside a
@@ -194,7 +146,6 @@ pub(crate) struct NamedSavepointFrame {
     /// SAVEPOINT begin. Cheap — values are `Arc`. Used by ROLLBACK TO
     /// to restore staged DDL on attached databases.
     pub(crate) staged_schema_snapshot: HashMap<usize, Arc<Schema>>,
-    pub(crate) hooks_memo: Option<SavepointMemo>,
 }
 
 /// Info returned by `rollback_named_savepoint_frame` so callers can
@@ -203,7 +154,6 @@ pub(crate) struct RollbackFrameInfo {
     pub(crate) main_schema_snapshot: Arc<Schema>,
     pub(crate) temp_schema_snapshot: Option<Arc<Schema>>,
     pub(crate) staged_schema_snapshot: HashMap<usize, Arc<Schema>>,
-    pub(crate) hooks_memo: Option<SavepointMemo>,
 }
 
 struct SchemaReparseGuard {
@@ -218,6 +168,39 @@ impl Drop for SchemaReparseGuard {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct PrepareOptions {
+    pub unqualified_database_search_path: Option<Vec<String>>,
+}
+
+/// Re-entrant state for [`Connection::reparse_schema_nonblock`] and the
+/// VACUUM-only [`Connection::reparse_schema_with_cookie_keeping_sequences`].
+/// `Start` is the fresh state (cookie not yet read / schema build not yet
+/// begun); `Building` carries the half-built schema, captured table-valued
+/// functions, the held reparse guard, and the current sub-phase across IO
+/// yields.
+#[derive(Default)]
+pub enum ReparseSchemaState {
+    #[default]
+    Start,
+    Building(Box<ReparseSchemaInner>),
+}
+
+pub struct ReparseSchemaInner {
+    /// Held for the whole reparse so a concurrent reparse on this connection
+    /// trips the recursion assert. Dropped when the schema is finalized.
+    _guard: SchemaReparseGuard,
+    fresh: Schema,
+    /// Built-in table-valued functions captured from the old schema; rehydrated
+    /// after the sqlite_schema scan since they don't survive re-parsing.
+    tvfs: Vec<Arc<crate::vtab::VirtualTable>>,
+    /// VACUUM-supplied sequence descriptors to graft onto the rebuilt schema
+    /// instead of re-reading each backing table. `None` for a normal reparse,
+    /// which recovers descriptors from disk in the `PopulateSequences` phase.
+    preserved_sequences: Option<rustc_hash::FxHashMap<String, Arc<crate::schema::Sequence>>>,
+    phase: ReparsePhase,
+}
+
 /// Test-only control over correlated-subquery rewrites.
 #[cfg(feature = "simulator")]
 #[derive(Debug, AtomicEnum, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +211,86 @@ pub enum SubqueryUnnestingMode {
     Disabled = 1,
     /// Use the rewritten plan whenever the rewrite applies.
     Forced = 2,
+}
+
+enum ReparsePhase {
+    /// Scanning `SELECT * FROM sqlite_schema` into `fresh`.
+    ParseSchema {
+        parse: Box<crate::util::ParseSchemaRowsState>,
+    },
+    /// Recovering sequence descriptors from each `__turso_internal_seq_*`
+    /// backing table via SQL (or grafting the VACUUM-preserved map). The
+    /// per-backing-table descriptor read yields IO, so the worklist and the
+    /// in-flight statement are carried across re-entry here.
+    PopulateSequences {
+        /// `(backing_table_name, seq_name)` worklist; `None` until lazily
+        /// computed. Left empty when preserved sequences are grafted.
+        pending: Option<crate::alloc::Vec<(String, String)>>,
+        /// Index of the backing table currently being read.
+        idx: usize,
+        /// In-flight descriptor `SELECT`, created lazily per backing table.
+        stmt: Option<Box<Statement>>,
+        /// Descriptor row `(start, inc, min, max, cycle)` captured from `stmt`.
+        meta: Option<(i64, i64, i64, i64, bool)>,
+        /// Sequence reconstructed from `meta`, retained while the watermark
+        /// query yields IO.
+        seq: Option<crate::schema::Sequence>,
+        /// In-flight watermark `SELECT`, created after `seq` is known.
+        watermark_stmt: Option<Box<Statement>>,
+        /// Watermark row `(value, is_called)` captured from `watermark_stmt`.
+        watermark_row: Option<(i64, bool)>,
+    },
+    /// Loading custom type definitions from the internal types table.
+    LoadTypes {
+        stmt: Box<Statement>,
+        type_rows: Vec<String>,
+    },
+    /// Best-effort ANALYZE-stats refresh before finalizing.
+    RefreshStats {
+        stats: crate::stats::RefreshAnalyzeStatsState,
+    },
+}
+
+#[cfg(not(feature = "fs"))]
+#[derive(Default)]
+pub(crate) enum AttachDatabaseState {
+    #[default]
+    Start,
+}
+
+#[cfg(feature = "fs")]
+#[derive(Default)]
+pub(crate) enum AttachDatabaseState {
+    #[default]
+    Start,
+    Init(Box<AttachDatabaseInitState>),
+    Bootstrap(Box<AttachDatabaseBootstrapState>),
+    Publish {
+        alias: String,
+        db: Arc<Database>,
+        pager: Arc<Pager>,
+    },
+    Done,
+}
+
+#[cfg(feature = "fs")]
+pub(crate) struct AttachDatabaseInitState {
+    alias: String,
+    reserved_space: Option<u8>,
+    db: Arc<Database>,
+    attached_is_fresh: bool,
+    encryption_key: Option<EncryptionKey>,
+    init_st: crate::InitState,
+}
+
+#[cfg(feature = "fs")]
+pub(crate) struct AttachDatabaseBootstrapState {
+    alias: String,
+    db: Arc<Database>,
+    pager: Arc<Pager>,
+    encryption_key: Option<EncryptionKey>,
+    bootstrap_conn: Option<Arc<Connection>>,
+    bootstrap_st: crate::mvcc::database::BootstrapState,
 }
 
 /// Re-entrant driver state for
@@ -268,39 +331,32 @@ pub enum SyncAutoincrementState {
         stmt: Box<Statement>,
         rows: Vec<(String, i64)>,
     },
-    /// Per table: read its sequence row, and advance it if it is behind
-    /// `sqlite_sequence`.
+    /// Per-table: read the backing `MAX(value)` then maybe upsert a watermark.
     Process {
         rows: Vec<(String, i64)>,
         idx: usize,
         sub: SyncRowStep,
-    },
-    /// Committing the MVCC transaction the sync statements ran in.
-    Commit {
-        mv_store: Arc<MvStore>,
-        state_machine: StateMachine<Box<MvccCommitStateMachine>>,
     },
 }
 
 /// Per-row sub-state of [`SyncAutoincrementState::Process`].
 #[derive(Default)]
 pub enum SyncRowStep {
-    /// Find `rows[idx]`'s backing table and start reading its sequence row.
+    /// Resolve `rows[idx]`'s backing table and start reading `MAX(value)`.
     #[default]
     Start,
-    /// Reading `(value, is_called)` of the backing table row with the largest value.
-    ReadSequenceRow {
+    /// Reading `MAX(value)` from the backing table.
+    ReadMax {
         backing_table_name: String,
-        seq: Arc<crate::schema::Sequence>,
-        stmt: Option<Box<Statement>>,
-        sequence_row: Option<(i64, bool)>,
+        stmt: Box<Statement>,
+        current_max: Option<i64>,
     },
     /// Running the `INSERT OR REPLACE` watermark upsert.
     Upsert { stmt: Box<Statement> },
 }
 
 #[derive(Default)]
-struct StatementActivity {
+pub(crate) struct StatementActivity {
     explicit_checkpoint_active: bool,
 }
 
@@ -323,193 +379,13 @@ impl Drop for ExplicitCheckpointGuard {
     }
 }
 
-/// How much storage the main database uses, read by
-/// [`Connection::storage_stats`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StorageStats {
-    /// The page size in bytes, as `PRAGMA page_size` returns it.
-    pub page_size: u32,
-    /// The pages in the database, as `PRAGMA page_count` returns it. Under
-    /// MVCC this counts the pages as of the last checkpoint of the logical
-    /// log: rows committed since then are only in the log.
-    pub page_count: u32,
-    /// The unused pages, as `PRAGMA freelist_count` returns it. Under MVCC,
-    /// as of the last checkpoint, like `page_count`.
-    pub freelist_count: u32,
-    /// The bytes written to the MVCC logical log since its last checkpoint,
-    /// which holds every change committed since then, deleted and replaced
-    /// rows included. 0 without MVCC.
-    pub logical_log_bytes: u64,
-}
-
-/// A read of [`StorageStats`], started by [`Connection::storage_stats`].
-pub struct StorageStatsRead {
-    connection: Arc<Connection>,
-    statement: Option<Statement>,
-    stats: Option<StorageStats>,
-}
-
-impl StorageStatsRead {
-    /// Reads the counts with a query of the engine's own, which the role the
-    /// connection's user set does not limit. It runs like a top-level
-    /// statement, in its own read transaction when no transaction is open.
-    /// Returns [`IOResult::IO`] when the query waits for storage: wait for
-    /// the completions and call `read` again. Do not run other statements
-    /// on the connection until it returns [`IOResult::Done`] or an error,
-    /// or until this value is dropped.
-    pub fn read(&mut self) -> Result<IOResult<StorageStats>> {
-        let statement = match &mut self.statement {
-            Some(statement) => statement,
-            None => self
-                .statement
-                .insert(self.connection.prepare_engine_metadata_read(
-                "SELECT * FROM pragma_page_size(), pragma_page_count(), pragma_freelist_count()",
-            )?),
-        };
-        let stats = &mut self.stats;
-        crate::return_if_io!(statement.run_with_row_callback_nonblock(|row| {
-            let count = |idx| {
-                u32::try_from(row.get::<i64>(idx)?)
-                    .map_err(|_| LimboError::InternalError("negative storage count".to_string()))
-            };
-            *stats = Some(StorageStats {
-                page_size: count(0)?,
-                page_count: count(1)?,
-                freelist_count: count(2)?,
-                logical_log_bytes: 0,
-            });
-            Ok(())
-        }));
-        let mut stats = self.stats.ok_or_else(|| {
-            LimboError::InternalError("storage stats query returned no row".to_string())
-        })?;
-        if let Some(mv_store) = self.connection.mv_store().as_ref() {
-            stats.logical_log_bytes = mv_store.logical_log_offset();
-        }
-        Ok(IOResult::Done(stats))
-    }
-}
-
-/// The objects that the running statement removes together with its
-/// target. A dependent object in the scope does not stop the removal,
-/// because the same statement removes it too. The order in which the
-/// statement removes the objects does not matter.
-#[derive(Clone, Debug)]
-pub enum RemovalScope {
-    /// Every object of the namespace, for `DROP SCHEMA ... CASCADE`.
-    Namespace(NamespaceId),
-    /// The tables and views of the main database that one `DROP` or
-    /// `TRUNCATE` of several relations, or `DROP ... CASCADE`, drops or
-    /// empties.
-    Relations(Arc<[(NamespaceId, Ident)]>),
-}
-
-impl RemovalScope {
-    /// Whether the statement removes the table or view `relation` of
-    /// `namespace`: drops it with what it owns, or for `TRUNCATE` deletes
-    /// all of its rows.
-    pub(crate) fn removes(&self, namespace: NamespaceId, relation: &str) -> bool {
-        match self {
-            Self::Namespace(removed) => *removed == namespace,
-            Self::Relations(relations) => relations.iter().any(|(removed_namespace, removed)| {
-                *removed_namespace == namespace && removed.is(relation)
-            }),
-        }
-    }
-}
-
-/// A stack of triggers: the triggers that a connection executes.
-pub struct TriggerStack {
-    triggers: RwLock<Vec<Arc<Trigger>>>,
-}
-
-impl TriggerStack {
-    pub(crate) fn new() -> Self {
-        Self {
-            triggers: RwLock::new(Vec::new()),
-        }
-    }
-
-    /// True if `trigger` is on the stack.
-    pub(crate) fn contains(&self, trigger: &Arc<Trigger>) -> bool {
-        self.triggers.read().iter().any(|t| Arc::ptr_eq(t, trigger))
-    }
-
-    pub(crate) fn push(&self, trigger: Arc<Trigger>) {
-        tracing::debug!("Starting trigger execution: {}", trigger.name);
-        self.triggers.write().push(trigger);
-    }
-
-    pub(crate) fn pop(&self) {
-        let trigger = self.triggers.write().pop();
-        tracing::debug!(
-            "Ending trigger execution: {:?}",
-            trigger.as_ref().map(|t| &t.name)
-        );
-    }
-
-    pub fn len(&self) -> usize {
-        self.triggers.read().len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.triggers.read().is_empty()
-    }
-}
-
-/// A boolean setting of the connection that the compiler reads into prepared
-/// statements. Only `Connection::store_setting` changes it. After a change
-/// through the Rust API (`Connection::set_compiled_flag`), each prepared
-/// statement prepares again before it runs. A flag PRAGMA
-/// (`Connection::set_pragma_flag`) leaves that to its `Expire` instruction, as
-/// in SQLite.
-pub(crate) struct CompiledFlag(AtomicBool);
-
-impl CompiledFlag {
-    pub(crate) fn new(value: bool) -> Self {
-        Self(AtomicBool::new(value))
-    }
-
-    pub(crate) fn get(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-}
-
-/// The name of each `CompiledFlag` of a connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CompiledSetting {
-    ForeignKeys,
-    DeferForeignKeys,
-    IgnoreCheckConstraints,
-    AutomaticIndex,
-    QueryOnly,
-    TxReadOnly,
-    RequireWhere,
-    CountChanges,
-    DqsDml,
-    FullColumnNames,
-    ShortColumnNames,
-    TriggersEnabled,
-    WritesStoredValues,
-}
-
-/// The MVCC transaction of each attached database, by database id.
-type AttachedMvTxs = HashMap<usize, (crate::mvcc::database::TxID, TransactionMode)>;
-
-/// The last value that each sequence gave to a connection, by the database
-/// and the normalized name of the sequence.
-type SequenceCurrvals = HashMap<(usize, String), i64>;
-
 /// Database connection handle.
 ///
-/// If you add a setting that affects SQL compilation or execution, make it a
-/// `CompiledFlag` when it is a boolean. Otherwise call
+/// If you add a setting that affects SQL compilation or execution, call
 /// `bump_prepare_context_generation()` in its setter so cached prepared
 /// statements know they need to be reprepared.
 pub struct Connection {
-    pub db: Arc<Database>,
-    context: Option<Arc<dyn Any + Send + Sync>>,
-    hooks: Option<Arc<dyn ConnectionHooks>>,
+    pub(crate) db: Arc<Database>,
     pub(crate) pager: ArcSwap<Pager>,
     pub(crate) schema: RwLock<Arc<Schema>>,
     /// Per-database schema cache (database_index -> schema)
@@ -517,27 +393,20 @@ pub struct Connection {
     pub(super) database_schemas: RwLock<HashMap<usize, Arc<Schema>>>,
     /// Whether to automatically commit transaction
     pub(crate) auto_commit: AtomicBool,
-    /// When the explicit transaction started. Valid only while autocommit is
-    /// off; see `start_explicit_transaction`.
-    explicit_transaction_start: RwLock<Option<WallClockInstant>>,
-    /// The times of the client command being executed, set by a server that
-    /// receives commands. See `Connection::set_command_times`. Boxed because
-    /// most connections never set them.
-    command_times: RwLock<Option<Box<crate::dialect::StatementTimes>>>,
     pub(super) transaction_state: AtomicTransactionState,
     /// True when an unfinished write statement inside an explicit transaction
     /// was reset or dropped and there was no statement savepoint to undo only
     /// that statement. COMMIT must roll back the whole transaction.
-    poisoned_tx: AtomicBool,
-    last_insert_rowid: AtomicI64,
+    pub(crate) poisoned_tx: AtomicBool,
+    pub(super) last_insert_rowid: AtomicI64,
     pub(crate) changes: AtomicI64,
     pub(crate) total_changes: AtomicI64,
-    pub syms: parking_lot::RwLock<SymbolTable>,
-    _shared_cache: bool,
-    cache_size: AtomicI32,
-    /// Page size from the last `PRAGMA page_size` on any database of this connection, or 0.
-    /// Like SQLite's `db->nextPagesize`, `VACUUM INTO` uses it for the output database.
-    pub(super) next_page_size: AtomicU32,
+    pub(crate) syms: parking_lot::RwLock<SymbolTable>,
+    pub(super) _shared_cache: bool,
+    pub(super) cache_size: AtomicI32,
+    /// page size used for an uninitialized database or the next vacuum command.
+    /// it's not always equal to the current page size of the database
+    pub(super) page_size: AtomicU16,
     /// Allowed automatic WAL maintenance actions for this connection.
     /// Stored as the `bits()` of a `WalAutoActions`. Default is
     /// `WalAutoActions::all_enabled()`. `wal_auto_actions_disable` clears
@@ -545,65 +414,53 @@ pub struct Connection {
     /// restart — sync-engine consumers rely on the latter staying disabled
     /// because rotating the WAL header invalidates their published
     /// watermarks.
-    wal_auto_actions: AtomicU8,
-    wal_autocheckpoint: AtomicU32,
+    pub(super) wal_auto_actions: AtomicU8,
     /// Whether MVCC commits should include portable logical-change metadata in
     /// the logical log.
     ///
     /// This is off by default because the metadata is only useful for raw-log
     /// consumers such as sync clients.
     #[cfg(feature = "conn_raw_api")]
-    portable_logical_changes_enabled: AtomicBool,
+    pub(super) portable_logical_changes_enabled: AtomicBool,
     #[cfg(feature = "conn_raw_api")]
-    mvcc_log_metadata: RwLock<HashMap<String, String>>,
-    capture_data_changes: RwLock<Option<CaptureDataChangesInfo>>,
+    pub(super) mvcc_log_metadata: RwLock<HashMap<String, String>>,
+    pub(super) capture_data_changes: RwLock<Option<CaptureDataChangesInfo>>,
     /// CDC v2: transaction ID for grouping CDC records by transaction.
     /// -1 means unset (will be assigned on first CDC write in the transaction).
-    cdc_transaction_id: AtomicI64,
-    closed: AtomicBool,
+    pub(crate) cdc_transaction_id: AtomicI64,
+    pub(super) closed: AtomicBool,
     /// Per-connection state for the `TEMP` schema (pager, last-committed
     /// snapshot, dirty-schema flag). See `TempDbContext`.
     pub(crate) temp: TempDbContext,
     /// Attached databases
     pub(super) attached_databases: RwLock<DatabaseCatalog>,
-    /// The names that qualify object names in SQL, each referring to a
-    /// database.
-    pub(super) qualifiers: Qualifiers,
-    /// The namespace names that a name without a namespace is looked up
-    /// through, in order. None means main, then the other databases by id.
-    search_path: RwLock<Option<Vec<String>>>,
     /// Set before the first temp or attached database is installed and
     /// never cleared, so the statement paths that visit the non-main pagers
     /// can skip the catalog locks while no such pager can exist.
     pub(super) has_non_main_pagers: AtomicBool,
-    query_only: CompiledFlag,
-    /// True while a READ ONLY transaction is active. Cleared when the
-    /// transaction ends (COMMIT, ROLLBACK, or any implicit rollback).
-    /// Unlike query_only, this is per-transaction: it resets automatically
-    /// when the transaction ends, so it is safe to use for BEGIN READ ONLY.
-    tx_read_only: CompiledFlag,
-    vdbe_trace: AtomicBool,
+    pub(super) query_only: AtomicBool,
+    pub(super) vdbe_trace: AtomicBool,
     /// If enabled, the UPDATE/DELETE statements must have a WHERE clause
-    dml_require_where: CompiledFlag,
+    pub(super) dml_require_where: AtomicBool,
     /// PRAGMA count_changes: when ON, each INSERT, UPDATE and DELETE returns
     /// one row with the number of rows it changed.
-    count_changes: CompiledFlag,
+    pub(super) count_changes: AtomicBool,
     /// PRAGMA fts_merge_threshold: number of visible FTS index segments a
     /// statement flush may leave behind before the write path merges them.
     /// 0 disables write-path merging.
-    fts_merge_threshold: AtomicI64,
+    pub(super) fts_merge_threshold: AtomicI64,
     /// SQLite DQS misfeature: when ON (default), unresolved double-quoted identifiers
     /// in DML statements fall back to string literals instead of raising an error.
-    dqs_dml: CompiledFlag,
+    pub(super) dqs_dml: AtomicBool,
     /// Deprecated pragma: when ON, column names include table prefix (TABLE.COLUMN)
-    full_column_names: CompiledFlag,
+    pub(super) full_column_names: AtomicBool,
     /// Deprecated pragma: when ON (default), column refs use just the column name
-    short_column_names: CompiledFlag,
+    pub(super) short_column_names: AtomicBool,
     /// Simulator-only planner control used by the differential fuzzer.
     #[cfg(feature = "simulator")]
-    subquery_unnesting_mode: AtomicSubqueryUnnestingMode,
+    pub(super) subquery_unnesting_mode: AtomicSubqueryUnnestingMode,
     /// Per-connection runtime extension loading flag.
-    enable_load_extension: AtomicBool,
+    pub(super) enable_load_extension: AtomicBool,
     /// Cumulative count of autonomous sequence inner-tx retries (each
     /// `WriteWriteConflict` / `BusySnapshot` / `Conflict` that
     /// `op_sequence_commit_inner_tx` absorbs via its retry budget bumps
@@ -615,28 +472,21 @@ pub struct Connection {
     /// a non-CYCLE nextval means inline backing-table compaction
     /// (or another contended write) was reintroduced.
     pub(crate) sequence_inner_retries: AtomicU64,
-    /// Next value returned by the test-only `test_nondet_counter()` function.
-    #[cfg(feature = "test_helper")]
-    pub(crate) test_nondet_counter: AtomicI64,
-    mv_tx: RwLock<Option<(crate::mvcc::database::TxID, TransactionMode)>>,
+    pub(crate) mv_tx: RwLock<Option<(crate::mvcc::database::TxID, TransactionMode)>>,
     /// Per-attached-database MVCC transactions.
-    /// Main DB uses `mv_tx` above for zero-cost hot path access. None until
-    /// the first transaction on an attached database, because most
-    /// connections attach no MVCC database.
-    attached_mv_txs: RwLock<Option<Box<AttachedMvTxs>>>,
+    /// Main DB uses `mv_tx` above for zero-cost hot path access.
+    pub(crate) attached_mv_txs:
+        RwLock<HashMap<usize, (crate::mvcc::database::TxID, TransactionMode)>>,
     #[cfg(any(test, injected_yields))]
-    yield_injector: RwLock<Option<Arc<dyn YieldInjector>>>,
+    pub(super) yield_injector: RwLock<Option<Arc<dyn YieldInjector>>>,
     #[cfg(any(test, injected_yields))]
-    failure_injector: RwLock<Option<Arc<dyn FailureInjector>>>,
+    pub(super) failure_injector: RwLock<Option<Arc<dyn FailureInjector>>>,
     #[cfg(any(test, injected_yields))]
-    yield_instance_id_counter: AtomicU64,
+    pub(super) yield_instance_id_counter: AtomicU64,
 
-    /// Ordered row changes captured once per connection transaction, with
-    /// consumer indexes for materialized-view maintenance.
-    pub(crate) transaction_changes: crate::incremental::view::TransactionChanges,
-    /// Prepared IVM bytecode keyed by schema epoch and physical view layout.
-    pub(crate) maintenance_program_cache:
-        crate::incremental::vdbe_maintenance::MaintenanceProgramCache,
+    /// Per-connection view transaction states for uncommitted changes. This represents
+    /// one entry per view that was touched in the transaction.
+    pub(crate) view_transaction_states: AllViewsTxState,
     /// Connection-level metrics aggregation
     pub metrics: RwLock<ConnectionMetrics>,
     /// Greater than zero if connection executes a program within a program
@@ -645,52 +495,32 @@ pub struct Connection {
     ///
     /// The state is integer as we may want to spawn deep nested programs (e.g. Root -[run]-> S1 -[run]-> S2 -[run]-> ...)
     /// and we need to track current nestedness depth in order to properly understand when we will reach the root back again
-    nestedness: AtomicI32,
-    /// The triggers that run now, the innermost last. A trigger does not fire
-    /// while it runs (see `op_program`), but other triggers on the same table
-    /// fire.
-    pub executing_triggers: TriggerStack,
-    /// Boxed, because only the connections of an encrypted database have a
-    /// key, and inline it takes 33 bytes.
-    pub(crate) encryption_key: Option<Box<EncryptionKey>>,
-    sync_mode: AtomicSyncMode,
-    temp_store: AtomicTempStore,
-    data_sync_retry: AtomicBool,
+    pub(super) nestedness: AtomicI32,
+    /// Stack of currently compiling triggers to prevent recursive trigger subprogram compilation
+    pub(super) compiling_triggers: RwLock<Vec<Arc<Trigger>>>,
+    /// Stack of currently executing triggers to prevent recursive trigger execution
+    /// Only prevents the same trigger from firing again, allowing different triggers on the same table to fire
+    pub(super) executing_triggers: RwLock<Vec<Arc<Trigger>>>,
+    pub(crate) encryption_key: RwLock<Option<EncryptionKey>>,
+    pub(super) encryption_cipher_mode: AtomicCipherMode,
+    pub(super) sync_mode: AtomicSyncMode,
+    pub(super) temp_store: AtomicTempStore,
+    pub(super) data_sync_retry: AtomicBool,
     /// Busy handler for lock contention
     /// Default is BusyHandler::None (return SQLITE_BUSY immediately)
-    busy_handler: RwLock<BusyHandler>,
+    pub(super) busy_handler: RwLock<BusyHandler>,
     /// Step-based progress callback for SQLite-compatible cancellation hooks.
-    progress_handler: ProgressHandler,
+    pub(super) progress_handler: ProgressHandler,
     /// Maximum execution time for a single statement on this connection.
     /// `Duration::ZERO` means disabled.
-    query_timeout_ms: AtomicU64,
+    pub(super) query_timeout_ms: AtomicU64,
     /// True when sqlite3_interrupt()-style cancellation is pending for active root statements.
-    interrupt_requested: AtomicBool,
+    pub(super) interrupt_requested: AtomicBool,
     /// Whether this is an internal connection used for MVCC bootstrap
-    is_mvcc_bootstrap_connection: AtomicBool,
+    pub(super) is_mvcc_bootstrap_connection: AtomicBool,
     /// Whether pragma foreign_keys=ON for this connection
-    fk_pragma: CompiledFlag,
-    /// What the statements that this connection prepares remove together
-    /// with their targets. Boxed because most connections never set it.
-    removal_scope: RwLock<Option<Box<RemovalScope>>>,
-    /// Whether pragma defer_foreign_keys=ON for this connection
-    defer_fk_pragma: CompiledFlag,
-    /// The count of [DeferredFkCounter::DeferredKeys].
-    fk_deferred_violations_of_deferred_keys: AtomicIsize,
-    /// The count of [DeferredFkCounter::ImmediateKeys].
-    fk_deferred_violations_of_immediate_keys: AtomicIsize,
-    /// Whether non-TEMP triggers fire for statements prepared on this
-    /// connection. TEMP triggers always fire, matching SQLite's
-    /// `SQLITE_DBCONFIG_ENABLE_TRIGGER`. Not exposed as a PRAGMA: a SQL
-    /// client must not be able to turn off triggers a database relies on
-    /// for its own rules. Only a Rust API caller (the sync engine's row
-    /// replay) can set it.
-    triggers_enabled: CompiledFlag,
-    /// Whether INSERT and UPDATE statements prepared on this connection write
-    /// the values they are given to custom-type columns as stored values,
-    /// without ENCODE. Set only on the connection VACUUM builds its copy of
-    /// the database with, like SQLite's `DBFLAG_Vacuum`.
-    writes_stored_values: CompiledFlag,
+    pub(super) fk_pragma: AtomicBool,
+    pub(crate) fk_deferred_violations: AtomicIsize,
     /// Number of active top-level write statements on this connection.
     ///
     /// This is currently only 0 or 1. We return Busy instead of allowing a
@@ -709,55 +539,37 @@ pub struct Connection {
     /// handles; a handle re-positions on its next blob operation after the
     /// checkpoint's cache clear).
     pub(crate) n_active_blob_statements: AtomicI32,
-    /// How many unfinished statements have opened a transaction with a
-    /// `Transaction` instruction, that is, read or write a database file.
-    /// SQLite's `db->nVdbeRead`.
-    pub(crate) n_active_read_statements: AtomicI32,
-    /// How many of `n_active_read_statements` free a b-tree
-    /// (`PreparedProgram::destroys_btree`), as DROP TABLE and DROP INDEX do.
-    pub(crate) n_active_destroy_statements: AtomicI32,
-    /// How many MVCC commit state machines of this connection exist, from
-    /// `CommitStateMachine::new` until they are dropped. While it is above 0,
-    /// only the statement stepping the commit may step (see `Statement::_step`).
-    pub(crate) n_active_mvcc_commits: AtomicI32,
     /// Prevents root statements and explicit checkpoints from overlapping on this connection.
-    statement_activity: Arc<Mutex<StatementActivity>>,
+    pub(crate) statement_activity: Arc<Mutex<StatementActivity>>,
     /// Whether pragma ignore_check_constraints=ON for this connection
-    check_constraints_pragma: CompiledFlag,
-    automatic_index_pragma: CompiledFlag,
+    pub(super) check_constraints_pragma: AtomicBool,
     /// Track when each virtual table instance is currently in transaction.
-    /// None until the first virtual table transaction, because most
-    /// connections use no virtual table module with transactions.
-    pub(crate) vtab_txn_states: RwLock<Option<Box<HashSet<u64>>>>,
+    pub(crate) vtab_txn_states: RwLock<HashSet<u64>>,
     /// One prepared cursor per index-method attachment touched by the active
     /// database transaction. Statement reset transfers cursors here so the
     /// eventual transaction outcome is delivered exactly once per attachment.
-    index_method_tx_cursors: Mutex<Vec<crate::index_method::TransactionIndexMethodCursor>>,
+    pub(crate) index_method_tx_cursors:
+        Mutex<Vec<crate::index_method::TransactionIndexMethodCursor>>,
     /// True while `index_method_tx_cursors` may be non-empty. Lets every
     /// commit/rollback skip the mutex and sort when no index method was ever
     /// touched — the overwhelmingly common case.
-    has_index_method_tx_cursors: crate::sync::atomic::AtomicBool,
+    pub(crate) has_index_method_tx_cursors: crate::sync::atomic::AtomicBool,
     /// Connection-level named savepoint stack used to mirror savepoint state
     /// onto temp/attached databases that start participating after SAVEPOINT.
-    named_savepoints: RwLock<Vec<NamedSavepointFrame>>,
+    pub(crate) named_savepoints: RwLock<Vec<NamedSavepointFrame>>,
     /// True while this connection is rebuilding its schema from sqlite_schema.
     /// Internal helper statements used during reload must not recursively
     /// trigger another schema reparse on the same connection.
-    schema_reparse_in_progress: AtomicBool,
+    pub(crate) schema_reparse_in_progress: AtomicBool,
     /// Generation counter bumped whenever any setting that affects PrepareContext
     /// changes. Allows prepared statements to cheaply detect when they need to be
     /// reprepared (single u64 comparison instead of rebuilding the full context).
-    /// A boolean setting is a `CompiledFlag`, whose only setter increments the
-    /// counter. The setter of a setting of another type must increment it.
+    /// IMPORTANT: this is a bit of a regression landmine because the generation
+    /// MUST be incremented whenever any setting that affects PrepareContext changes,
+    /// and this is not currently centralized; each setter bumps the generation individually.
     pub(crate) prepare_context_generation: AtomicU64,
-    /// Per-connection last-returned value for each sequence (for currval()),
-    /// by the database and normalized name of the sequence. None until the
-    /// first value, because most connections use no sequence.
-    sequence_currvals: RwLock<Option<Box<SequenceCurrvals>>>,
-    /// The role the session logged in as. `SET ROLE` checks against it.
-    session_role: RoleId,
-    /// The role whose privileges statements are checked against.
-    current_role: RwLock<RoleId>,
+    /// Per-connection last-returned value for each sequence (for currval()).
+    pub(crate) sequence_currvals: RwLock<HashMap<String, i64>>,
 }
 
 // SAFETY: This needs to be audited for thread safety.
@@ -821,156 +633,10 @@ impl Drop for Connection {
                 .n_connections
                 .fetch_sub(1, crate::sync::atomic::Ordering::SeqCst);
         }
-        // No cursor or statement reaches the injectors of this connection after
-        // the drop, so they no longer count as installed. This runs last, so
-        // that the rollback above still reaches the injection points.
-        #[cfg(any(test, injected_yields))]
-        for installed in [
-            self.yield_injector.read().is_some(),
-            self.failure_injector.read().is_some(),
-        ] {
-            if installed {
-                crate::mvcc::yield_hooks::count_installed_injector(false);
-            }
-        }
     }
 }
 
 impl Connection {
-    /// Builds a connection to `db` that uses `pager`, and counts it in the
-    /// connections of `db`. The connection starts in autocommit mode, with the
-    /// default settings, a copy of the schema of the database and the built-in
-    /// symbols of the database.
-    pub(crate) fn new(
-        db: &Arc<Database>,
-        role: RoleId,
-        is_mvcc_bootstrap_connection: bool,
-        pager: Arc<Pager>,
-        encryption_key: Option<EncryptionKey>,
-        default_cache_size: i32,
-        context: ConnectionContext,
-    ) -> Arc<Connection> {
-        // The connection shares the maps of the built-in symbols until it
-        // changes one of them.
-        let syms = db.builtin_syms.read().clone();
-        let conn = Arc::new(Connection {
-            db: db.clone(),
-            context: context.value,
-            hooks: context.hooks,
-            pager: ArcSwap::new(pager),
-            schema: RwLock::new(db.schema.lock().clone()),
-            database_schemas: RwLock::new(HashMap::default()),
-            auto_commit: AtomicBool::new(true),
-            explicit_transaction_start: RwLock::new(None),
-            command_times: RwLock::new(None),
-            transaction_state: AtomicTransactionState::new(TransactionState::None),
-            poisoned_tx: AtomicBool::new(false),
-            last_insert_rowid: AtomicI64::new(0),
-            changes: AtomicI64::new(0),
-            total_changes: AtomicI64::new(0),
-            syms: parking_lot::RwLock::new(syms),
-            _shared_cache: false,
-            cache_size: AtomicI32::new(default_cache_size),
-            next_page_size: AtomicU32::new(0),
-            wal_auto_actions: AtomicU8::new(WalAutoActions::all_enabled().bits()),
-            wal_autocheckpoint: AtomicU32::new(1000),
-            #[cfg(feature = "conn_raw_api")]
-            portable_logical_changes_enabled: AtomicBool::new(false),
-            #[cfg(feature = "conn_raw_api")]
-            mvcc_log_metadata: RwLock::new(HashMap::default()),
-            capture_data_changes: RwLock::new(None),
-            cdc_transaction_id: AtomicI64::new(-1),
-            closed: AtomicBool::new(false),
-            temp: crate::connection::TempDbContext::new(),
-            attached_databases: RwLock::new(DatabaseCatalog::new()),
-            qualifiers: crate::Qualifiers::default(),
-            search_path: RwLock::new(None),
-            has_non_main_pagers: AtomicBool::new(false),
-            query_only: CompiledFlag::new(false),
-            tx_read_only: CompiledFlag::new(false),
-            vdbe_trace: AtomicBool::new(false),
-            dml_require_where: CompiledFlag::new(false),
-            count_changes: CompiledFlag::new(false),
-            fts_merge_threshold: AtomicI64::new(crate::index_method::DEFAULT_FTS_MERGE_THRESHOLD),
-            dqs_dml: CompiledFlag::new(true),
-            sequence_inner_retries: AtomicU64::new(0),
-            #[cfg(feature = "test_helper")]
-            test_nondet_counter: AtomicI64::new(0),
-            mv_tx: RwLock::new(None),
-            attached_mv_txs: RwLock::new(None),
-            #[cfg(any(test, injected_yields))]
-            yield_injector: RwLock::new(None),
-            #[cfg(any(test, injected_yields))]
-            failure_injector: RwLock::new(None),
-            #[cfg(any(test, injected_yields))]
-            yield_instance_id_counter: AtomicU64::new(1),
-            transaction_changes: TransactionChanges::with_io(db.io.clone()),
-            maintenance_program_cache:
-                crate::incremental::vdbe_maintenance::MaintenanceProgramCache::new(),
-            metrics: RwLock::new(ConnectionMetrics::new()),
-            nestedness: AtomicI32::new(0),
-            executing_triggers: crate::connection::TriggerStack::new(),
-            encryption_key: encryption_key.map(Box::new),
-            sync_mode: AtomicSyncMode::new(SyncMode::Full),
-            temp_store: AtomicTempStore::new(crate::TempStore::Default),
-            data_sync_retry: AtomicBool::new(false),
-            busy_handler: RwLock::new(BusyHandler::None),
-            progress_handler: ProgressHandler::new(),
-            query_timeout_ms: AtomicU64::new(0),
-            interrupt_requested: AtomicBool::new(false),
-            is_mvcc_bootstrap_connection: AtomicBool::new(is_mvcc_bootstrap_connection),
-            full_column_names: CompiledFlag::new(false),
-            short_column_names: CompiledFlag::new(true),
-            #[cfg(feature = "simulator")]
-            subquery_unnesting_mode: crate::connection::AtomicSubqueryUnnestingMode::new(
-                crate::connection::SubqueryUnnestingMode::Auto,
-            ),
-            enable_load_extension: AtomicBool::new(db.can_load_extensions()),
-            fk_pragma: CompiledFlag::new(db.dialect_ref().enforces_foreign_keys_by_default()),
-            removal_scope: RwLock::new(None),
-            defer_fk_pragma: CompiledFlag::new(false),
-            fk_deferred_violations_of_deferred_keys: AtomicIsize::new(0),
-            fk_deferred_violations_of_immediate_keys: AtomicIsize::new(0),
-            triggers_enabled: CompiledFlag::new(true),
-            writes_stored_values: CompiledFlag::new(false),
-            n_active_writes: AtomicI32::new(0),
-            n_active_root_statements: AtomicI32::new(0),
-            n_active_blob_statements: AtomicI32::new(0),
-            n_active_read_statements: AtomicI32::new(0),
-            n_active_destroy_statements: AtomicI32::new(0),
-            n_active_mvcc_commits: AtomicI32::new(0),
-            statement_activity: Arc::new(Mutex::new(
-                crate::connection::StatementActivity::default(),
-            )),
-            check_constraints_pragma: CompiledFlag::new(false),
-            automatic_index_pragma: CompiledFlag::new(true),
-            vtab_txn_states: RwLock::new(None),
-            index_method_tx_cursors: crate::sync::Mutex::new(Vec::new()),
-            has_index_method_tx_cursors: crate::sync::atomic::AtomicBool::new(false),
-            named_savepoints: RwLock::new(Vec::new()),
-            schema_reparse_in_progress: AtomicBool::new(false),
-            prepare_context_generation: AtomicU64::new(0),
-            session_role: role,
-            current_role: RwLock::new(role),
-            sequence_currvals: RwLock::new(None),
-        });
-        // Close and drop of the connection lower this count.
-        db.n_connections.fetch_add(1, Ordering::SeqCst);
-        conn
-    }
-
-    pub fn context<C: Any>(&self) -> Option<&C> {
-        self.context.as_deref()?.downcast_ref()
-    }
-
-    pub fn has_active_root_statement(&self) -> bool {
-        self.n_active_root_statements.load(Ordering::SeqCst) > 0
-    }
-
-    pub(crate) fn hooks(&self) -> Option<&dyn ConnectionHooks> {
-        self.hooks.as_deref()
-    }
-
     fn schema_reparse_guard(self: &Arc<Connection>) -> SchemaReparseGuard {
         let was_reparsing = self.schema_reparse_in_progress.swap(true, Ordering::SeqCst);
         turso_assert!(
@@ -987,12 +653,13 @@ impl Connection {
     }
 
     pub(crate) fn empty_temp_schema(&self) -> Arc<Schema> {
-        // new_schema only fails if built-in type SQL is malformed (programmer bug).
-        let mut schema = self
-            .db
-            .new_schema()
-            .expect("built-in type definitions are malformed");
-        schema.copy_table_valued_functions(&self.db.clone_schema());
+        // with_options only fails if built-in type SQL is malformed (programmer bug).
+        let mut schema = Schema::with_options(
+            self.db.experimental_custom_types_enabled(),
+            self.db.dialect().as_ref(),
+        )
+        .expect("built-in type definitions are malformed");
+        schema.generated_columns_enabled = self.db.experimental_generated_columns_enabled();
         Arc::new(schema)
     }
 
@@ -1002,6 +669,7 @@ impl Connection {
             .with_custom_types(self.db.experimental_custom_types_enabled())
             .with_index_method(self.db.experimental_index_method_enabled())
             .with_vacuum(self.db.experimental_vacuum_enabled())
+            .with_generated_columns(self.db.experimental_generated_columns_enabled())
             .with_without_rowid(self.db.experimental_without_rowid_enabled())
     }
 
@@ -1034,7 +702,7 @@ impl Connection {
                 None,
                 self.db.dialect(),
             )?;
-            let pager = db._init(None, None)?;
+            let pager = Arc::new(db._init(None, None)?);
             pager.set_initial_page_size(page_size)?;
             return Ok(TempDatabase {
                 db,
@@ -1065,7 +733,7 @@ impl Connection {
                 None,
                 self.db.dialect(),
             )?;
-            let pager = db._init(None, None)?;
+            let pager = Arc::new(db._init(None, None)?);
             pager.set_initial_page_size(page_size)?;
             Ok(TempDatabase {
                 db,
@@ -1085,7 +753,7 @@ impl Connection {
                 None,
                 self.db.dialect(),
             )?;
-            let pager = db._init(None, None)?;
+            let pager = Arc::new(db._init(None, None)?);
             pager.set_initial_page_size(page_size)?;
             Ok(TempDatabase { db, pager })
         }
@@ -1102,7 +770,7 @@ impl Connection {
             None,
             self.db.dialect(),
         )?;
-        let pager = db._init(None, None)?;
+        let pager = Arc::new(db._init(None, None)?);
         pager.set_initial_page_size(self.get_page_size())?;
         Ok(TempDatabase {
             db,
@@ -1112,13 +780,8 @@ impl Connection {
         })
     }
 
-    /// Returns true once the per-connection temp database has been created.
-    pub fn has_temp_database(&self) -> bool {
-        self.temp.database.read().is_some()
-    }
-
     pub(crate) fn ensure_temp_database(&self) -> Result<()> {
-        if self.has_temp_database() {
+        if self.temp.database.read().is_some() {
             return Ok(());
         }
 
@@ -1126,7 +789,7 @@ impl Connection {
         let mut guard = self.temp.database.write();
         if guard.is_none() {
             self.has_non_main_pagers.store(true, Ordering::Release);
-            *guard = Some(Box::new(temp_db));
+            *guard = Some(temp_db);
         }
         Ok(())
     }
@@ -1136,10 +799,6 @@ impl Connection {
     /// Drops the temp pager, clears the committed schema snapshot and
     /// the dirty-schema flag. Called by `set_temp_store` when the user
     /// changes `PRAGMA temp_store` outside of an explicit transaction.
-    #[turso_macros::spec(
-        captures: self.has_non_main_pagers.load(Ordering::Acquire) as had_non_main_pagers,
-        ensures: |_| !had_non_main_pagers || self.has_non_main_pagers.load(Ordering::Acquire),
-    )]
     fn reset_temp_database(&self) {
         if let Some(temp_db) = self.temp.database.write().take() {
             temp_db.pager.rollback_attached();
@@ -1221,7 +880,7 @@ impl Connection {
     /// connection setting that is tracked in `PrepareContext` changes, so that
     /// prepared statements know they need to be reprepared.
     #[inline]
-    pub fn bump_prepare_context_generation(&self) {
+    pub(crate) fn bump_prepare_context_generation(&self) {
         self.prepare_context_generation
             .fetch_add(1, Ordering::Release);
     }
@@ -1256,11 +915,61 @@ impl Connection {
         self.nestedness.fetch_add(-1, Ordering::SeqCst);
     }
 
+    /// Check if a specific trigger is currently compiling (for recursive trigger prevention)
+    pub fn trigger_is_compiling(&self, trigger: &Arc<Trigger>) -> bool {
+        let compiling = self.compiling_triggers.read();
+        if let Some(trigger) = compiling.iter().find(|t| Arc::ptr_eq(t, trigger)) {
+            tracing::debug!("Trigger is already compiling: {}", trigger.name);
+            return true;
+        }
+        false
+    }
+
+    pub fn start_trigger_compilation(&self, trigger: Arc<Trigger>) {
+        tracing::debug!("Starting trigger compilation: {}", trigger.name);
+        self.compiling_triggers.write().push(trigger);
+    }
+
+    pub fn end_trigger_compilation(&self) {
+        tracing::debug!(
+            "Ending trigger compilation: {:?}",
+            self.compiling_triggers.read().last().map(|t| &t.name)
+        );
+        self.compiling_triggers.write().pop();
+    }
+
+    /// Check if a specific trigger is currently executing (for recursive trigger prevention)
+    pub fn is_trigger_executing(&self, trigger: &Arc<Trigger>) -> bool {
+        let executing = self.executing_triggers.read();
+        if let Some(active_trigger) = executing.iter().find(|t| Arc::ptr_eq(t, trigger)) {
+            tracing::debug!("Trigger is already executing: {}", trigger.name);
+            debug_assert!(Arc::ptr_eq(active_trigger, trigger));
+            return true;
+        }
+        false
+    }
+
+    pub fn start_trigger_execution(&self, trigger: Arc<Trigger>) {
+        tracing::debug!("Starting trigger execution: {}", trigger.name);
+        self.executing_triggers.write().push(trigger);
+    }
+
+    pub fn end_trigger_execution(&self) {
+        tracing::debug!(
+            "Ending trigger execution: {:?}",
+            self.executing_triggers.read().last().map(|t| &t.name)
+        );
+        self.executing_triggers.write().pop();
+    }
+
     fn should_retry_cross_process_schema_lookup(
         self: &Arc<Connection>,
         err: &LimboError,
     ) -> Result<bool> {
-        if !matches!(err, LimboError::UndefinedTable(_)) {
+        let LimboError::ParseError(msg) = err else {
+            return Ok(false);
+        };
+        if !msg.contains("no such table") && !msg.contains("table not found") {
             return Ok(false);
         }
         if self.get_tx_state() != TransactionState::None {
@@ -1279,6 +988,7 @@ impl Connection {
         cmd: Cmd,
         input: &str,
         origin: StatementOrigin,
+        prepare_options: &PrepareOptions,
     ) -> Result<(Program, Arc<Pager>, QueryMode)> {
         self.maybe_update_schema();
 
@@ -1296,6 +1006,7 @@ impl Connection {
             mode,
             input,
             origin,
+            prepare_options,
         ) {
             Ok(program) => Ok((program, pager, mode)),
             Err(err) if self.should_retry_cross_process_schema_lookup(&err)? => {
@@ -1327,6 +1038,7 @@ impl Connection {
                     mode,
                     input,
                     origin,
+                    prepare_options,
                 )
                 .map(|program| (program, pager, mode))
             }
@@ -1338,16 +1050,8 @@ impl Connection {
         self._prepare(sql)
     }
 
-    /// The rules that say when two names are the same name in the databases
-    /// of this connection.
-    pub(crate) fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
-        self.dialect().ident_rules()
-    }
-
-    /// Prepares `sql`, which is in SQLite syntax whatever the dialect of the
-    /// database is.
     pub fn prepare_sqlite(self: &Arc<Connection>, sql: impl AsRef<str>) -> Result<Statement> {
-        self.prepare_with_text(sql, StatementOrigin::Root, SqlText::Engine)
+        self.prepare_with_origin(sql, StatementOrigin::Root)
     }
 
     #[doc(hidden)]
@@ -1356,7 +1060,7 @@ impl Connection {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
-    fn _prepare(self: &Arc<Connection>, sql: impl AsRef<str>) -> Result<Statement> {
+    pub fn _prepare(self: &Arc<Connection>, sql: impl AsRef<str>) -> Result<Statement> {
         self.prepare_with_origin(sql, StatementOrigin::Root)
     }
 
@@ -1365,20 +1069,6 @@ impl Connection {
         self: &Arc<Connection>,
         sql: impl AsRef<str>,
         origin: StatementOrigin,
-    ) -> Result<Statement> {
-        let text = if origin.is_engine() {
-            SqlText::Engine
-        } else {
-            SqlText::Dialect
-        };
-        self.prepare_with_text(sql, origin, text)
-    }
-
-    fn prepare_with_text(
-        self: &Arc<Connection>,
-        sql: impl AsRef<str>,
-        origin: StatementOrigin,
-        text: SqlText,
     ) -> Result<Statement> {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
@@ -1399,7 +1089,7 @@ impl Connection {
 
             let (cmd, byte_offset_end) = {
                 crate::stack::trace_stack!("parse");
-                self.parse_sql_as(sql, text)?
+                self.parse_sql(sql)?
             };
             let cmd = match cmd {
                 Some(cmd) => cmd,
@@ -1412,21 +1102,17 @@ impl Connection {
             let input = str::from_utf8(&sql.as_bytes()[..byte_offset_end])
                 .unwrap()
                 .trim();
-            let (program, pager, mode) = self.compile_cmd(cmd, input, origin)?;
+            let prepare_options = PrepareOptions::default();
+            let (program, pager, mode) = self.compile_cmd(cmd, input, origin, &prepare_options)?;
 
-            Statement::new_with_origin(
+            Ok(Statement::new_with_origin(
                 program,
-                self.clone(),
                 pager,
                 mode,
                 byte_offset_end,
                 origin,
                 needs_nested_guard,
-            )
-            .map(|mut statement| {
-                statement.read_sql_as(text);
-                statement
-            })
+            ))
         })();
         if result.is_err() && needs_nested_guard {
             self.end_nested();
@@ -1449,6 +1135,15 @@ impl Connection {
         self.prepare_translated_cmd(ast::Cmd::Stmt(stmt), input)
     }
 
+    pub fn prepare_translated_stmt_with_options(
+        self: &Arc<Connection>,
+        stmt: ast::Stmt,
+        input: &str,
+        prepare_options: &PrepareOptions,
+    ) -> Result<Statement> {
+        self.prepare_translated_cmd_with_options(ast::Cmd::Stmt(stmt), input, prepare_options)
+    }
+
     /// Prepare an already-translated command while keeping the original SQL
     /// text.
     pub fn prepare_translated_cmd(
@@ -1456,7 +1151,16 @@ impl Connection {
         cmd: ast::Cmd,
         input: &str,
     ) -> Result<Statement> {
-        self.prepare_cmd_with_input_and_origin(cmd, input, StatementOrigin::Root)
+        self.prepare_translated_cmd_with_options(cmd, input, &PrepareOptions::default())
+    }
+
+    pub fn prepare_translated_cmd_with_options(
+        self: &Arc<Connection>,
+        cmd: ast::Cmd,
+        input: &str,
+        prepare_options: &PrepareOptions,
+    ) -> Result<Statement> {
+        self.prepare_cmd_with_input_and_origin(cmd, input, StatementOrigin::Root, prepare_options)
     }
 
     #[turso_macros::trace_stack]
@@ -1465,6 +1169,7 @@ impl Connection {
         cmd: ast::Cmd,
         input: &str,
         origin: StatementOrigin,
+        prepare_options: &PrepareOptions,
     ) -> Result<Statement> {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
@@ -1474,16 +1179,15 @@ impl Connection {
             self.start_nested();
         }
         let result = (|| {
-            let (program, pager, mode) = self.compile_cmd(cmd, input, origin)?;
-            Statement::new_with_origin(
+            let (program, pager, mode) = self.compile_cmd(cmd, input, origin, prepare_options)?;
+            Ok(Statement::new_with_origin(
                 program,
-                self.clone(),
                 pager,
                 mode,
                 0,
                 origin,
                 needs_nested_guard,
-            )
+            ))
         })();
         if result.is_err() && needs_nested_guard {
             self.end_nested();
@@ -1510,35 +1214,12 @@ impl Connection {
             .store(true, Ordering::SeqCst);
     }
 
-    /// Reads the schema cookie that is committed in the database file. Must be called outside of
-    /// any transaction, because it starts a read transaction by itself.
-    #[turso_macros::spec(requires: self.get_tx_state() == TransactionState::None)]
-    fn read_committed_schema_cookie(&self) -> Result<u32> {
-        if self.mv_store().is_some() {
-            return self.read_current_schema_cookie().or_else(|err| match err {
-                LimboError::Page1NotAlloc => Ok(0),
-                other => Err(other),
-            });
-        }
-        let pager = self.pager.load().clone();
-        pager.begin_read_tx()?;
-        let cookie = pager
-            .io
-            .block(|| pager.with_header(|header| header.schema_cookie));
-        pager.end_read_tx();
-        match cookie {
-            Ok(cookie) => Ok(cookie.get()),
-            // A fresh database has no page 1, so its schema version is 0.
-            Err(LimboError::Page1NotAlloc) => Ok(0),
-            Err(err) => Err(err),
-        }
-    }
-
     /// Parse schema from scratch if version of schema for the connection differs from the schema cookie in the root page.
     /// This function must be called outside of any transaction because internally it will start transaction session by itself.
     /// In multi-process mode, this is the only way to discover schema changes made by other processes.
     pub fn maybe_reparse_schema(self: &Arc<Connection>) -> Result<()> {
         let pager = self.pager.load().clone();
+        let mv_store = self.mv_store();
 
         // maybe_reparse_schema must be called outside any explicit transaction
         // because it starts its own read transaction to load a fresh view of
@@ -1556,7 +1237,32 @@ impl Connection {
             pager.set_schema_cookie(None);
         }
 
-        let on_disk_schema_version = self.read_committed_schema_cookie()?;
+        let on_disk_schema_version = if mv_store.as_ref().is_some() {
+            self.read_current_schema_cookie().or_else(|err| match err {
+                LimboError::Page1NotAlloc => Ok(0),
+                other => Err(other),
+            })?
+        } else {
+            // first, quickly read schema_version from the root page in order to check if schema changed
+            pager.begin_read_tx()?;
+            let on_disk_schema_version = pager
+                .io
+                .block(|| pager.with_header(|header| header.schema_cookie));
+
+            let on_disk_schema_version = match on_disk_schema_version {
+                Ok(db_schema_version) => db_schema_version.get(),
+                Err(LimboError::Page1NotAlloc) => {
+                    // this means this is a fresh db, so return a schema version of 0
+                    0
+                }
+                Err(err) => {
+                    pager.end_read_tx();
+                    return Err(err);
+                }
+            };
+            pager.end_read_tx();
+            on_disk_schema_version
+        };
 
         let db_schema_version = self.db.schema.lock().schema_version;
         tracing::debug!(
@@ -1671,39 +1377,348 @@ impl Connection {
         pager.cleanup_read_tx();
     }
 
-    /// Prepares a read of an engine table that holds state the schema is
-    /// built from: the schema table or the dialect's own schema state. The table belongs to the engine, so its name is looked up in
-    /// every database, whatever the search path says, and no role's
-    /// privileges limit the read. The read is a top-level statement, so it
-    /// runs in its own read transaction when the schema is read outside a
-    /// transaction.
-    pub(crate) fn prepare_engine_metadata_read(
+    /// Blocking shim: drives [`Self::reparse_schema_nonblock`] to completion.
+    /// Retained for the many synchronous callers (statement reprepare, attach,
+    /// extension load, vacuum). The genuinely non-blocking callers (MVCC
+    /// bootstrap, the open-db state machine) drive `*_nonblock` directly.
+    pub(crate) fn reparse_schema(self: &Arc<Connection>) -> Result<()> {
+        let io = self.pager.load().io.clone();
+        let mut state = ReparseSchemaState::default();
+        io.block(|| self.reparse_schema_nonblock(&mut state))
+    }
+
+    /// VACUUM-only reparse that grafts a caller-supplied sequence-
+    /// descriptor map onto the freshly parsed schema rather than re-
+    /// reading the backing tables from disk. VACUUM preserves every
+    /// sequence's definition (start/inc/min/max/cycle) — only physical
+    /// page locations change — so the source connection's pre-VACUUM
+    /// sequences map is still valid for the post-VACUUM image.
+    ///
+    /// Blocking shim: VACUUM runs through the VDBE stepping layer (which
+    /// does not thread IO out), so it drives the non-blocking reparse to
+    /// completion here, seeding the `PopulateSequences` phase with the
+    /// preserved map so it grafts rather than re-reading each backing table.
+    pub(crate) fn reparse_schema_with_cookie_keeping_sequences(
         self: &Arc<Connection>,
-        sql: &str,
-    ) -> Result<Statement> {
-        self.prepare_with_origin(sql, StatementOrigin::EngineMetadataRead)
+        cookie: u32,
+        sequences: rustc_hash::FxHashMap<String, Arc<crate::schema::Sequence>>,
+    ) -> Result<()> {
+        let io = self.pager.load().io.clone();
+        let mut state = ReparseSchemaState::default();
+        // `init_reparse_building` consumes the preserved map exactly once, on
+        // the first (Start) invocation; `io.block` re-invokes the closure on
+        // every IO completion, so `take()` yields `Some` only that first time.
+        let mut preserved = Some(sequences);
+        io.block(|| {
+            if matches!(state, ReparseSchemaState::Start) {
+                state = ReparseSchemaState::Building(Box::new(
+                    self.init_reparse_building(cookie, preserved.take())?,
+                ));
+            }
+            self.drive_reparse_building(&mut state)
+        })
     }
 
-    /// Prepares `SELECT * FROM sqlite_schema` as an engine metadata read
-    /// (see [`Self::prepare_engine_metadata_read`]). It is built as a
-    /// statement so that reading the schema parses no SQL.
-    pub(crate) fn prepare_schema_table_read(self: &Arc<Connection>) -> Result<Statement> {
-        self.prepare_ast_stmt_with_origin(
-            select_all_from(crate::schema::SCHEMA_TABLE_NAME),
-            StatementOrigin::EngineMetadataRead,
-        )
+    /// Non-blocking schema reparse. Reads the current schema cookie, then drives
+    /// the schema rebuild via the shared [`ReparseSchemaState`].
+    pub(crate) fn reparse_schema_nonblock(
+        self: &Arc<Connection>,
+        state: &mut ReparseSchemaState,
+    ) -> crate::types::IOResultOr<()> {
+        use crate::types::IOResult;
+        if matches!(state, ReparseSchemaState::Start) {
+            // read cookie before consuming statement program - otherwise we can
+            // end up reading cookie with closed transaction state
+            let cookie = crate::return_if_io!(self.read_current_schema_cookie_nonblock());
+            *state =
+                ReparseSchemaState::Building(Box::new(self.init_reparse_building(cookie, None)?));
+        }
+        self.drive_reparse_building(state)
     }
 
-    /// Prepares a schema statement of the engine's own: SQLite text whatever
-    /// the database's dialect, allowed to name the engine's reserved objects,
-    /// and run as an ordinary top-level statement with its own transaction
-    /// work. Frontends use it to create and fill their internal tables at
-    /// open, like the relation catalog of the PostgreSQL frontend.
-    pub fn prepare_engine_schema_statement(self: &Arc<Connection>, sql: &str) -> Result<Statement> {
-        self.start_nested();
-        let statement = self.prepare_with_origin(sql, StatementOrigin::EngineSchemaWrite);
-        self.end_nested();
-        statement
+    /// Synchronous setup shared by the reparse entry points: install the cookie,
+    /// build a fresh schema, capture table-valued functions, install the empty
+    /// schema (the reprepare hack), and prepare the sqlite_schema scan.
+    /// `preserved_sequences` is `Some` only for VACUUM, which grafts the map in
+    /// the `PopulateSequences` phase instead of re-reading the backing tables.
+    fn init_reparse_building(
+        self: &Arc<Connection>,
+        cookie: u32,
+        preserved_sequences: Option<rustc_hash::FxHashMap<String, Arc<crate::schema::Sequence>>>,
+    ) -> Result<ReparseSchemaInner> {
+        let guard = self.schema_reparse_guard();
+        self.pager.load().set_schema_cookie(Some(cookie));
+        // create fresh schema as some objects can be deleted
+        let mut fresh = Schema::with_options(
+            self.experimental_custom_types_enabled(),
+            self.db.dialect().as_ref(),
+        )?;
+        fresh.generated_columns_enabled = self.db.experimental_generated_columns_enabled();
+        fresh.schema_version = cookie;
+
+        // Capture built-in table-valued functions (e.g. generate_series, json_each)
+        // before dropping the old schema. These are registered programmatically and
+        // don't survive re-parsing from sqlite_schema alone.
+        let tvfs: Vec<Arc<crate::vtab::VirtualTable>> = self
+            .schema
+            .read()
+            .tables
+            .values()
+            .filter_map(|table| match table.as_ref() {
+                crate::schema::Table::Virtual(vtab)
+                    if matches!(vtab.kind, turso_ext::VTabKind::TableValuedFunction) =>
+                {
+                    Some(vtab.clone())
+                }
+                _ => None,
+            })
+            .collect();
+
+        // TODO: this is hack to avoid a cyclical problem with schema reprepare
+        // The problem here is that we prepare a statement here, but when the statement tries
+        // to execute it, it first checks the schema cookie to see if it needs to reprepare the statement.
+        // But in this occasion it will always reprepare, and we get an error. So we trick the statement by swapping our schema
+        // with a new clean schema that has the same header cookie.
+        self.with_schema_mut(|schema| {
+            *schema = fresh.try_clone()?;
+            Ok::<_, crate::alloc::TryReserveError>(())
+        })??;
+
+        let stmt = self.prepare("SELECT * FROM sqlite_schema")?;
+
+        // MVCC bootstrap connection gets the "baseline" from the DB file and ignores anything in MV store
+        let mv_tx = if self.is_mvcc_bootstrap_connection() {
+            None
+        } else {
+            self.get_mv_tx()
+        };
+        Ok(ReparseSchemaInner {
+            _guard: guard,
+            fresh,
+            tvfs,
+            preserved_sequences,
+            phase: ReparsePhase::ParseSchema {
+                parse: Box::new(crate::util::ParseSchemaRowsState::new(stmt, mv_tx)),
+            },
+        })
+    }
+
+    /// Drive the schema-rebuild phases held in `state` (must be `Building`).
+    /// Yields IO; on completion installs the finished schema and resets `state`.
+    fn drive_reparse_building(
+        self: &Arc<Connection>,
+        state: &mut ReparseSchemaState,
+    ) -> crate::types::IOResultOr<()> {
+        use crate::types::IOResult;
+        loop {
+            let ReparseSchemaState::Building(inner) = state else {
+                unreachable!("drive_reparse_building requires Building state");
+            };
+            match &mut inner.phase {
+                ReparsePhase::ParseSchema { parse } => {
+                    // Resolver so attached-db qualifiers in temp triggers can be
+                    // mapped to their actual index on this connection.
+                    let attached_resolver = |name: &str| -> Option<usize> {
+                        self.attached_databases
+                            .read()
+                            .get_database_by_name(&crate::util::normalize_ident(name))
+                            .map(|(idx, _)| idx)
+                    };
+                    crate::return_if_io!(crate::util::parse_schema_rows(
+                        parse,
+                        &mut inner.fresh,
+                        &self.syms.read(),
+                        &attached_resolver,
+                        self.db.dialect().as_ref(),
+                    ));
+
+                    // Rehydrate built-in table-valued functions captured at init.
+                    for vtab in &inner.tvfs {
+                        let normalized = crate::util::normalize_ident(&vtab.name);
+                        inner.fresh.tables.entry(normalized).or_insert_with(|| {
+                            Arc::new(crate::schema::Table::Virtual(vtab.clone()))
+                        });
+                    }
+
+                    // Next: recover sequence descriptors (or graft the VACUUM map).
+                    inner.phase = ReparsePhase::PopulateSequences {
+                        pending: None,
+                        idx: 0,
+                        stmt: None,
+                        meta: None,
+                        seq: None,
+                        watermark_stmt: None,
+                        watermark_row: None,
+                    };
+                }
+                ReparsePhase::PopulateSequences {
+                    pending,
+                    idx,
+                    stmt,
+                    meta,
+                    seq,
+                    watermark_stmt,
+                    watermark_row,
+                } => {
+                    // Lazy init: graft the VACUUM-preserved descriptor map, or
+                    // compute the worklist of backing tables to read from disk.
+                    // When there is real work, install `fresh` first so the
+                    // descriptor SELECTs can resolve the backing tables.
+                    if pending.is_none() {
+                        if let Some(sequences) = inner.preserved_sequences.take() {
+                            inner.fresh.sequences = sequences;
+                            *pending = Some(crate::alloc::vec![]);
+                        } else {
+                            let work = inner.fresh.sequence_backing_table_names();
+                            if !work.is_empty() {
+                                self.with_schema_mut(|schema| {
+                                    *schema = inner.fresh.try_clone()?;
+                                    Ok::<_, crate::alloc::TryReserveError>(())
+                                })??;
+                            }
+                            *pending = Some(work);
+                        }
+                    }
+
+                    // Read each remaining backing table's descriptor row. The
+                    // backing table is internal; a missing/unreadable descriptor
+                    // row is on-disk corruption (not "sequence missing"), so any
+                    // failure surfaces as `Corrupt` and fails the open rather than
+                    // silently dropping the sequence.
+                    loop {
+                        let entry = {
+                            let work = pending.as_ref().expect("pending initialized above");
+                            if *idx >= work.len() {
+                                break;
+                            }
+                            work[*idx].clone()
+                        };
+                        let (backing_table_name, seq_name) = entry;
+                        let normalized = crate::util::normalize_ident(&seq_name);
+                        if inner.fresh.sequences.contains_key(&normalized) {
+                            *idx += 1;
+                            *stmt = None;
+                            *meta = None;
+                            *seq = None;
+                            *watermark_stmt = None;
+                            *watermark_row = None;
+                            continue;
+                        }
+                        if seq.is_none() {
+                            crate::return_if_io!(self.read_seq_descriptor_row_nonblock(
+                                &backing_table_name,
+                                &seq_name,
+                                stmt,
+                                meta,
+                            ));
+                            *seq = Some(Self::sequence_from_descriptor_meta(
+                                &seq_name,
+                                &backing_table_name,
+                                *meta,
+                            )?);
+                            *stmt = None;
+                            *meta = None;
+                        }
+                        let sequence = seq.as_ref().expect("sequence set above");
+                        crate::return_if_io!(self.read_sequence_watermark_row_nonblock(
+                            &backing_table_name,
+                            sequence,
+                            watermark_stmt,
+                            watermark_row,
+                        ));
+                        let watermark = Self::sequence_watermark_from_row(
+                            &backing_table_name,
+                            sequence,
+                            *watermark_row,
+                        )?;
+                        if let Some(mv_store) = self.db.get_mv_store().as_ref() {
+                            mv_store.set_sequence_watermark(&normalized, watermark);
+                        }
+                        let sequence = seq.take().expect("sequence set above");
+                        inner.fresh.sequences.insert(normalized, Arc::new(sequence));
+                        *idx += 1;
+                        *stmt = None;
+                        *meta = None;
+                        *watermark_stmt = None;
+                        *watermark_row = None;
+                    }
+
+                    // Decide whether to load custom types next.
+                    if self.experimental_custom_types_enabled()
+                        && inner
+                            .fresh
+                            .tables
+                            .contains_key(crate::schema::TURSO_TYPES_TABLE_NAME)
+                    {
+                        // Temporarily install the schema so we can query against it.
+                        self.with_schema_mut(|schema| {
+                            *schema = inner.fresh.try_clone()?;
+                            Ok::<_, crate::alloc::TryReserveError>(())
+                        })??;
+                        let stmt = self.prepare_internal(format!(
+                            "SELECT name, sql FROM {}",
+                            crate::schema::TURSO_TYPES_TABLE_NAME
+                        ))?;
+                        inner.phase = ReparsePhase::LoadTypes {
+                            stmt: Box::new(stmt),
+                            type_rows: Vec::new(),
+                        };
+                    } else {
+                        inner.phase = ReparsePhase::RefreshStats {
+                            stats: Default::default(),
+                        };
+                    }
+                }
+                ReparsePhase::LoadTypes { stmt, type_rows } => {
+                    // Type loading is best-effort: log and continue on error.
+                    let scan = (|| -> IOResultOr<()> {
+                        crate::return_if_io!(stmt.run_with_row_callback_nonblock(|row| {
+                            type_rows.push(row.get::<&str>(1)?.to_string());
+                            Ok(())
+                        }));
+                        Ok(IOResult::Done(()))
+                    })();
+                    match scan {
+                        Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
+                        Ok(IOResult::Done(())) => {
+                            let type_rows = std::mem::take(type_rows);
+                            if let Err(e) = inner.fresh.load_type_definitions(&type_rows) {
+                                tracing::warn!("Failed to load custom types: {}", e);
+                            }
+                            inner.phase = ReparsePhase::RefreshStats {
+                                stats: Default::default(),
+                            };
+                        }
+                        Err(e) => {
+                            tracing::warn!("Failed to load custom types: {}", e);
+                            inner.phase = ReparsePhase::RefreshStats {
+                                stats: Default::default(),
+                            };
+                        }
+                    }
+                }
+                ReparsePhase::RefreshStats { stats } => {
+                    // Best-effort load stats if sqlite_stat1 is present.
+                    crate::return_if_io!(crate::stats::refresh_analyze_stats_nonblock(self, stats));
+
+                    // Finalize: install the rebuilt schema. Take ownership so the
+                    // guard drops and `state` is reusable.
+                    let ReparseSchemaState::Building(inner) = std::mem::take(state) else {
+                        unreachable!("state is Building");
+                    };
+                    let fresh = inner.fresh;
+                    tracing::debug!(
+                        "reparse_schema: schema_version={}, tables={:?}",
+                        fresh.schema_version,
+                        fresh.tables.keys()
+                    );
+                    self.with_schema_mut(|schema| {
+                        *schema = fresh;
+                    })?;
+                    return Ok(IOResult::Done(()));
+                }
+            }
+        }
     }
 
     pub(crate) fn read_current_schema_cookie(&self) -> Result<u32> {
@@ -1722,7 +1737,7 @@ impl Connection {
     /// Non-blocking variant of [`Self::read_current_schema_cookie`]. The MVCC
     /// path reads an in-memory header (never yields); the pager path may yield
     /// while reading page 1. Idempotent across re-entry.
-    fn read_current_schema_cookie_nonblock(&self) -> crate::types::IOResultOr<u32> {
+    pub(crate) fn read_current_schema_cookie_nonblock(&self) -> crate::types::IOResultOr<u32> {
         use crate::types::IOResult;
         if let Some(mv_store) = self.mv_store().as_ref() {
             let tx_id = self.get_mv_tx_id();
@@ -1750,12 +1765,14 @@ impl Connection {
         tracing::trace!("Preparing and executing batch: {}", sql);
 
         let mut remaining = sql;
+        let prepare_options = PrepareOptions::default();
         while let (Some(cmd), byte_offset_end) = self.parse_sql(remaining)? {
             let input = str::from_utf8(&remaining.as_bytes()[..byte_offset_end])
                 .unwrap()
                 .trim();
-            let (program, pager, mode) = self.compile_cmd(cmd, input, StatementOrigin::Root)?;
-            Statement::new(program, self.clone(), pager, mode, 0)?.run_ignore_rows()?;
+            let (program, pager, mode) =
+                self.compile_cmd(cmd, input, StatementOrigin::Root, &prepare_options)?;
+            Statement::new(program, pager, mode, 0).run_ignore_rows()?;
             remaining = &remaining[byte_offset_end..];
         }
         Ok(())
@@ -1773,11 +1790,30 @@ impl Connection {
         let input = str::from_utf8(&sql.as_bytes()[..byte_offset_end])
             .unwrap()
             .trim();
-        let Some(cmd) = cmd else {
-            return Ok(None);
-        };
-        let (program, pager, mode) = self.compile_cmd(cmd, input, StatementOrigin::Root)?;
-        Ok(Some(Statement::new(program, self.clone(), pager, mode, 0)?))
+        match cmd {
+            Some(cmd) => self.run_cmd(cmd, input),
+            None => Ok(None),
+        }
+    }
+
+    #[instrument(skip_all, level = Level::DEBUG)]
+    pub(crate) fn run_cmd(
+        self: &Arc<Connection>,
+        cmd: Cmd,
+        input: &str,
+    ) -> Result<Option<Statement>> {
+        if self.is_closed() {
+            return Err(LimboError::InternalError("Connection closed".to_string()));
+        }
+        let prepare_options = PrepareOptions::default();
+        let (program, pager, mode) =
+            self.compile_cmd(cmd, input, StatementOrigin::Root, &prepare_options)?;
+        let stmt = Statement::new(program, pager, mode, 0);
+        Ok(Some(stmt))
+    }
+
+    pub fn query_runner<'a>(self: &'a Arc<Connection>, sql: &'a [u8]) -> QueryRunner<'a> {
+        QueryRunner::new(self, sql)
     }
 
     /// Execute will run a query from start to finish taking ownership of I/O because it will run pending I/Os if it didn't finish.
@@ -1790,14 +1826,16 @@ impl Connection {
         }
         let sql = sql.as_ref();
         let mut remaining = sql;
+        let prepare_options = PrepareOptions::default();
         while let (Some(cmd), byte_offset_end) = self.parse_sql(remaining)? {
             let input = str::from_utf8(&remaining.as_bytes()[..byte_offset_end])
                 .unwrap()
                 .trim();
-            let (program, pager, mode) = self.compile_cmd(cmd, input, StatementOrigin::Root)?;
+            let (program, pager, mode) =
+                self.compile_cmd(cmd, input, StatementOrigin::Root, &prepare_options)?;
             {
                 crate::stack::trace_stack!("run");
-                Statement::new(program, self.clone(), pager.clone(), mode, 0)?.run_ignore_rows()?;
+                Statement::new(program, pager.clone(), mode, 0).run_ignore_rows()?;
             }
             remaining = &remaining[byte_offset_end..];
         }
@@ -1809,9 +1847,6 @@ impl Connection {
         self: &Arc<Connection>,
         sql: impl AsRef<str>,
     ) -> Result<Option<(Statement, usize)>> {
-        if self.is_closed() {
-            return Err(LimboError::InternalError("Connection closed".to_string()));
-        }
         let (cmd, byte_offset_end) = self.parse_sql(sql.as_ref())?;
         let Some(cmd) = cmd else {
             return Ok(None);
@@ -1819,19 +1854,14 @@ impl Connection {
         let input = str::from_utf8(&sql.as_ref().as_bytes()[..byte_offset_end])
             .unwrap()
             .trim();
-        let (program, pager, mode) = self.compile_cmd(cmd, input, StatementOrigin::Root)?;
-        let stmt = Statement::new(program, self.clone(), pager, mode, 0)?;
+        let prepare_options = PrepareOptions::default();
+        let (program, pager, mode) =
+            self.compile_cmd(cmd, input, StatementOrigin::Root, &prepare_options)?;
+        let stmt = Statement::new(program, pager, mode, 0);
         Ok(Some((stmt, byte_offset_end)))
     }
 
-    pub(crate) fn parse_sql_as(&self, sql: &str, text: SqlText) -> Result<(Option<Cmd>, usize)> {
-        match text {
-            SqlText::Dialect => self.parse_sql(sql),
-            SqlText::Engine => self.dialect().parse_internal(sql),
-        }
-    }
-
-    fn parse_sql(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
+    pub(crate) fn parse_sql(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         self.db.dialect().parse(sql)
     }
 
@@ -1844,7 +1874,6 @@ impl Connection {
         use crate::util::MEMORY_PATH;
         let opts = OpenOptions::parse(uri)?;
         let flags = opts.get_flags()?;
-        let encryption_opts = opts.encryption_opts()?;
         if opts.path == MEMORY_PATH || matches!(opts.mode, OpenMode::Memory) {
             let io = Arc::new(MemoryIO::new());
             let db = Database::open_file_with_flags(
@@ -1852,19 +1881,26 @@ impl Connection {
                 MEMORY_PATH,
                 flags,
                 db_opts,
-                encryption_opts.clone(),
+                None,
                 dialect,
             )?;
-            let conn = db.connect(
-                ConnectOpts::new(SessionRole::Superuser).with_encryption_key(
-                    encryption_opts
-                        .as_ref()
-                        .map(|opts| EncryptionKey::from_hex_string(&opts.hexkey))
-                        .transpose()?,
-                ),
-            )?;
+            let conn = db.connect()?;
             return Ok((io, conn));
         }
+        let encryption_opts = match (opts.cipher.clone(), opts.hexkey.clone()) {
+            (Some(cipher), Some(hexkey)) => Some(EncryptionOpts { cipher, hexkey }),
+            (Some(_), None) => {
+                return Err(LimboError::InvalidArgument(
+                    "hexkey is required when cipher is provided".to_string(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(LimboError::InvalidArgument(
+                    "cipher is required when hexkey is provided".to_string(),
+                ));
+            }
+            (None, None) => None,
+        };
         let (io, db) = Database::open_new(
             &opts.path,
             opts.vfs.as_ref(),
@@ -1878,169 +1914,115 @@ impl Connection {
             std::fs::set_permissions(&opts.path, perms.permissions())
                 .map_err(|e| io_error(e, "set_permissions"))?;
         }
-        let key = opts
-            .hexkey
-            .as_deref()
-            .map(EncryptionKey::from_hex_string)
-            .transpose()?;
-        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser).with_encryption_key(key))?;
+        let conn = db.connect()?;
+        if let Some(cipher) = opts.cipher {
+            let _ = conn.pragma_update("cipher", format!("'{cipher}'"));
+        }
+        if let Some(hexkey) = opts.hexkey {
+            let _ = conn.pragma_update("hexkey", format!("'{hexkey}'"));
+        }
         Ok((io, conn))
     }
 
     #[cfg(feature = "fs")]
-    pub(crate) fn from_uri_attached(
+    fn from_uri_attached(
         uri: &str,
         mut db_opts: DatabaseOpts,
         main_db_flags: OpenFlags,
         io: Arc<dyn IO>,
         dialect: Arc<dyn crate::Dialect>,
-        page_size: PageSize,
-    ) -> Result<(Arc<Database>, Option<EncryptionKey>)> {
+    ) -> Result<(Arc<Database>, Option<EncryptionOpts>)> {
         let opts = OpenOptions::parse(uri)?;
         let mut flags = opts.get_flags()?;
         if main_db_flags.contains(OpenFlags::ReadOnly) {
             flags |= OpenFlags::ReadOnly;
         }
-        let encryption_opts = opts.encryption_opts()?;
-        let encryption_key = encryption_opts
-            .as_ref()
-            .map(|opts| EncryptionKey::from_hex_string(&opts.hexkey))
-            .transpose()?;
-        db_opts = db_opts.with_encryption(encryption_opts.is_some());
+        let encryption_opts = match (opts.cipher.clone(), opts.hexkey.clone()) {
+            (Some(cipher), Some(hexkey)) => Some(EncryptionOpts { cipher, hexkey }),
+            (Some(_), None) => {
+                return Err(LimboError::InvalidArgument(
+                    "hexkey is required when cipher is provided".to_string(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(LimboError::InvalidArgument(
+                    "cipher is required when hexkey is provided".to_string(),
+                ));
+            }
+            (None, None) => None,
+        };
+        if encryption_opts.is_some() {
+            db_opts = db_opts.with_encryption(true);
+        }
         let io = opts.vfs.map(Database::io_for_vfs).unwrap_or(Ok(io))?;
-        let db = Database::open(
+        let db = Database::open_file_with_flags(
             io.clone(),
             &opts.path,
-            crate::OpenOptions::new(dialect)
-                .flags(flags)
-                .db_opts(db_opts)
-                .encryption(encryption_opts)
-                .page_size(page_size),
+            flags,
+            db_opts,
+            encryption_opts.clone(),
+            dialect,
         )?;
         if let Some(modeof) = opts.modeof {
             let perms = std::fs::metadata(modeof).map_err(|e| io_error(e, "metadata"))?;
             std::fs::set_permissions(&opts.path, perms.permissions())
                 .map_err(|e| io_error(e, "set_permissions"))?;
         }
-        Ok((db, encryption_key))
+        Ok((db, encryption_opts))
     }
 
     pub fn set_foreign_keys_enabled(&self, enable: bool) {
-        self.set_compiled_flag(CompiledSetting::ForeignKeys, enable);
+        self.fk_pragma.store(enable, Ordering::Release);
+        self.bump_prepare_context_generation();
     }
 
     pub fn foreign_keys_enabled(&self) -> bool {
-        self.fk_pragma.get()
+        self.fk_pragma.load(Ordering::Acquire)
     }
 
-    /// Sets what the statements prepared from now on remove together with
-    /// their targets, or None. A dependent object in `scope` does not stop
-    /// such a statement.
-    ///
-    /// Unlike the other settings that statements are compiled with, this
-    /// does not make the prepared statements of the connection prepare again:
-    /// a caller sets the scope only around the preparing and stepping of the
-    /// statements that it removes the objects with, and clears it before the
-    /// connection runs any other statement. So no statement prepared with one
-    /// scope runs with another, and a `TRUNCATE` of several tables does not
-    /// make every prepared statement of the connection prepare again.
-    pub fn set_removal_scope(&self, scope: Option<RemovalScope>) {
-        *self.removal_scope.write() = scope.map(Box::new);
+    pub fn set_check_constraints_ignored(&self, ignore: bool) {
+        self.check_constraints_pragma
+            .store(ignore, Ordering::Release);
     }
 
-    pub(crate) fn removal_scope(&self) -> Option<RemovalScope> {
-        self.removal_scope.read().as_deref().cloned()
+    pub fn check_constraints_ignored(&self) -> bool {
+        self.check_constraints_pragma.load(Ordering::Acquire)
     }
 
-    /// Turns non-TEMP triggers on or off for statements prepared from now on.
-    /// TEMP triggers keep firing either way (SQLite's
-    /// `SQLITE_DBCONFIG_ENABLE_TRIGGER` rule). Already-prepared statements are
-    /// unaffected until they are reprepared.
-    pub fn set_triggers_enabled(&self, enable: bool) {
-        self.set_compiled_flag(CompiledSetting::TriggersEnabled, enable);
+    pub(crate) fn clear_deferred_foreign_key_violations(&self) -> isize {
+        self.fk_deferred_violations.swap(0, Ordering::Release)
     }
 
-    pub fn triggers_enabled(&self) -> bool {
-        self.triggers_enabled.get()
+    pub(crate) fn get_deferred_foreign_key_violations(&self) -> isize {
+        self.fk_deferred_violations.load(Ordering::Acquire)
     }
 
-    pub(crate) fn set_writes_stored_values(&self, enable: bool) {
-        self.set_compiled_flag(CompiledSetting::WritesStoredValues, enable);
+    pub(crate) fn increment_deferred_foreign_key_violations(&self, v: isize) {
+        self.fk_deferred_violations.fetch_add(v, Ordering::AcqRel);
     }
 
-    pub(crate) fn writes_stored_values(&self) -> bool {
-        self.writes_stored_values.get()
-    }
-
-    /// Like SQLite, turning the pragma off also drops every counted foreign
-    /// key violation, including those of DEFERRABLE INITIALLY DEFERRED keys.
-    pub(crate) fn set_defer_foreign_keys(&self, enable: bool) {
-        self.set_compiled_flag(CompiledSetting::DeferForeignKeys, enable);
-    }
-
-    pub(crate) fn defer_foreign_keys(&self) -> bool {
-        self.defer_fk_pragma.get()
-    }
-
-    pub(crate) fn set_check_constraints_ignored(&self, ignore: bool) {
-        self.set_compiled_flag(CompiledSetting::IgnoreCheckConstraints, ignore);
-    }
-
-    pub(crate) fn check_constraints_ignored(&self) -> bool {
-        self.check_constraints_pragma.get()
-    }
-
-    pub(crate) fn automatic_index(&self) -> bool {
-        self.automatic_index_pragma.get()
-    }
-
-    /// The foreign key violations that COMMIT checks.
-    pub(crate) fn deferred_fk_violations(&self) -> DeferredFkViolations {
-        DeferredFkViolations {
-            deferred_keys: self
-                .fk_deferred_violations_of_deferred_keys
-                .load(Ordering::Acquire),
-            immediate_keys: self
-                .fk_deferred_violations_of_immediate_keys
-                .load(Ordering::Acquire),
+    /// Query the CREATE TYPE SQL definitions stored in __turso_internal_types.
+    /// The connection's schema must already contain the table definitions so
+    /// that `prepare` can resolve the table name. Returns an empty Vec if the
+    /// types table does not exist.
+    pub(crate) fn query_stored_type_definitions(self: &Arc<Connection>) -> Result<Vec<String>> {
+        let has_types_table = {
+            let s = self.schema.read();
+            s.tables.contains_key(crate::schema::TURSO_TYPES_TABLE_NAME)
+        };
+        if !has_types_table {
+            return Ok(Vec::new());
         }
-    }
-
-    /// Gives back the violations that a savepoint or a statement saved when
-    /// it started.
-    pub(crate) fn restore_deferred_fk_violations(&self, violations: DeferredFkViolations) {
-        self.fk_deferred_violations_of_deferred_keys
-            .store(violations.deferred_keys, Ordering::Release);
-        self.fk_deferred_violations_of_immediate_keys
-            .store(violations.immediate_keys, Ordering::Release);
-    }
-
-    /// Forgets the violations that COMMIT checks, and returns them.
-    pub(crate) fn clear_deferred_fk_violations(&self) -> DeferredFkViolations {
-        DeferredFkViolations {
-            deferred_keys: self
-                .fk_deferred_violations_of_deferred_keys
-                .swap(0, Ordering::AcqRel),
-            immediate_keys: self
-                .fk_deferred_violations_of_immediate_keys
-                .swap(0, Ordering::AcqRel),
-        }
-    }
-
-    pub(crate) fn deferred_fk_violation_count(&self, counter: DeferredFkCounter) -> isize {
-        self.deferred_fk_counter(counter).load(Ordering::Acquire)
-    }
-
-    pub(crate) fn add_deferred_fk_violations(&self, counter: DeferredFkCounter, delta: isize) {
-        self.deferred_fk_counter(counter)
-            .fetch_add(delta, Ordering::AcqRel);
-    }
-
-    fn deferred_fk_counter(&self, counter: DeferredFkCounter) -> &AtomicIsize {
-        match counter {
-            DeferredFkCounter::DeferredKeys => &self.fk_deferred_violations_of_deferred_keys,
-            DeferredFkCounter::ImmediateKeys => &self.fk_deferred_violations_of_immediate_keys,
-        }
+        let mut type_stmt = self.prepare_internal(format!(
+            "SELECT name, sql FROM {}",
+            crate::schema::TURSO_TYPES_TABLE_NAME
+        ))?;
+        let mut type_rows = Vec::new();
+        type_stmt.run_with_row_callback(|row| {
+            type_rows.push(row.get::<&str>(1)?.to_string());
+            Ok(())
+        })?;
+        Ok(type_rows)
     }
 
     pub fn maybe_update_schema(&self) {
@@ -2078,12 +2060,8 @@ impl Connection {
         }
     }
 
-    pub(crate) fn begin_concurrent_is_pending(&self) -> bool {
-        self.get_tx_state().is_pending_concurrent()
-    }
-
     fn has_no_open_transaction_state(&self) -> bool {
-        self.get_tx_state().no_btree_tx_open()
+        matches!(self.get_tx_state(), TransactionState::None)
             && self.get_mv_tx().is_none()
             && self.next_attached_mv_tx().is_none()
     }
@@ -2136,39 +2114,7 @@ impl Connection {
         Ok(Some(generation))
     }
 
-    pub(crate) fn refresh_schema_for_reprepare(self: &Arc<Self>) -> Result<()> {
-        let in_snapshot_without_ddl = matches!(
-            self.get_tx_state(),
-            TransactionState::Read
-                | TransactionState::Write {
-                    schema_did_change: false
-                }
-        );
-        if self.mv_store().is_none() && in_snapshot_without_ddl {
-            // Compile against the schema cookie in this connection's read snapshot. The schema
-            // cache shared by all connections can be older (a writer's commit is visible before
-            // it calls `publish_schema_if_newer`) or newer (another connection committed after
-            // this snapshot was taken).
-            let cookie = match self.read_current_schema_cookie() {
-                Ok(cookie) => cookie,
-                // An empty database has no page 1 yet, and its schema cookie is 0.
-                Err(LimboError::Page1NotAlloc) => 0,
-                Err(err) => return Err(err),
-            };
-            if self.schema.read().schema_version == cookie {
-                return Ok(());
-            }
-            // Copy the shared schema when it matches the snapshot. Reparse only if neither the
-            // connection's schema nor the shared one does.
-            let shared_schema = self.db.schema.lock().clone();
-            if shared_schema.schema_version == cookie {
-                *self.schema.write() = shared_schema;
-            } else {
-                self.reparse_schema()?;
-            }
-            self.bump_prepare_context_generation();
-            return Ok(());
-        }
+    pub(crate) fn refresh_schema_from_shared_for_reprepare(&self) {
         let current_schema = self.schema.read().clone();
         let schema = self.db.schema.lock().clone();
         if current_schema.schema_version < schema.schema_version
@@ -2179,7 +2125,6 @@ impl Connection {
             *self.schema.write() = schema;
             self.bump_prepare_context_generation();
         }
-        Ok(())
     }
 
     /// Read schema version at current transaction
@@ -2324,22 +2269,9 @@ impl Connection {
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn wal_get_frame(&self, frame_no: u64, frame: &mut [u8]) -> Result<WalFrameInfo> {
         use crate::storage::sqlite3_ondisk::parse_wal_frame_header;
-        use crate::Buffer;
 
-        let buffer = Arc::new(Buffer::new_temporary(frame.len()));
-        let pager = self.pager.load();
-        let started_read_tx = !pager.holds_read_lock();
-        if started_read_tx {
-            pager.begin_read_tx()?;
-        }
-        let result = pager
-            .wal_get_frame(frame_no, buffer.clone())
-            .and_then(|c| self.db.io.wait_for_completion(c));
-        if started_read_tx {
-            pager.end_read_tx();
-        }
-        result?;
-        frame.copy_from_slice(buffer.as_slice());
+        let c = self.pager.load().wal_get_frame(frame_no, frame)?;
+        self.db.io.wait_for_completion(c)?;
         let (header, _) = parse_wal_frame_header(frame);
         Ok(WalFrameInfo {
             page_no: header.page_number,
@@ -2375,7 +2307,7 @@ impl Connection {
         self.set_tx_state(TransactionState::Write {
             schema_did_change: false,
         });
-        self.start_explicit_transaction(pager.io.current_time_wall_clock());
+        self.auto_commit.store(false, Ordering::SeqCst);
 
         Ok(())
     }
@@ -2401,7 +2333,6 @@ impl Connection {
                     .block(|| {
                         return_if_io!(pager.commit_wal(
                             WalAutoActions::empty(),
-                            self.get_wal_autocheckpoint(),
                             self.get_sync_mode(),
                             self.get_data_sync_retry(),
                         ));
@@ -2409,23 +2340,14 @@ impl Connection {
                         Ok(IOResult::Done(()))
                     })
                     .err()
-            } else if self.get_sync_mode() == SyncMode::Full && wal.is_dirty() {
-                let synced = wal
-                    .sync(pager.get_sync_type())
-                    .and_then(|c| pager.io.wait_for_completion(c));
-                if let Err(err) = &synced {
-                    crate::storage::pager::assert_sync_error_may_retry(
-                        self.get_data_sync_retry(),
-                        err,
-                    );
-                }
-                synced.err()
             } else {
                 None
             };
 
             self.auto_commit.store(true, Ordering::SeqCst);
             self.set_tx_state(TransactionState::None);
+            wal.end_write_tx();
+            wal.end_read_tx();
 
             if !force_commit {
                 // remove all non-commited changes in case if WAL session left some suffix without commit frame
@@ -2436,8 +2358,6 @@ impl Connection {
                 }
                 pager.rollback(false, self, true);
             }
-            wal.end_write_tx();
-            wal.end_read_tx();
             if let Some(err) = commit_err {
                 return Err(err);
             }
@@ -2515,18 +2435,10 @@ impl Connection {
         }
     }
 
-    /// Close a connection and checkpoint. Fails with `StatementsInProgress`
-    /// while an MVCC commit of this connection is in progress.
+    /// Close a connection and checkpoint.
     pub fn close(&self) -> Result<()> {
         if self.is_closed() {
             return Ok(());
-        }
-        // Rolling back a transaction whose commit has built its log record
-        // would remove its rows in memory while recovery still replays them.
-        if self.n_active_mvcc_commits.load(Ordering::SeqCst) > 0 {
-            return Err(LimboError::StatementsInProgress(
-                "cannot close a connection while a commit is in progress",
-            ));
         }
         self.closed.store(true, Ordering::SeqCst);
         let pager = self.pager.load();
@@ -2558,12 +2470,10 @@ impl Connection {
         self.clear_mvcc_log_meta();
 
         let is_memory_db = is_memory_like(&self.db.path);
-        // For MVCC the shutdown checkpoint only fsyncs the WAL, which is needed only while
-        // the WAL holds frames that are not yet copied into the database file.
-        let should_checkpoint_on_close = pager.wal.as_ref().is_none_or(|wal| {
-            wal.should_checkpoint_on_close()
-                && (!self.mvcc_enabled() || wal.get_max_frame_in_wal() > wal.backfill_frame())
-        });
+        let should_checkpoint_on_close = pager
+            .wal
+            .as_ref()
+            .is_none_or(|wal| wal.should_checkpoint_on_close());
         if self.db.n_connections.fetch_sub(1, Ordering::SeqCst).eq(&1)
             && !self.db.is_readonly()
             && !is_memory_db
@@ -2594,15 +2504,6 @@ impl Connection {
         WalAutoActions::from_bits_truncate(self.wal_auto_actions.load(Ordering::SeqCst))
     }
 
-    pub(crate) fn get_wal_autocheckpoint(&self) -> u32 {
-        self.wal_autocheckpoint.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn set_wal_autocheckpoint(&self, frames: u32) {
-        self.wal_autocheckpoint.store(frames, Ordering::SeqCst);
-        self.bump_prepare_context_generation();
-    }
-
     /// Publish the connection's current schema snapshot to the shared database
     /// cache after a successful commit so other live connections can refresh.
     pub fn publish_schema_if_newer(&self) {
@@ -2630,45 +2531,6 @@ impl Connection {
             *current = schema.as_ref().try_clone()?;
             Ok(())
         })?;
-        Ok(())
-    }
-
-    /// Like [`Self::publish_schema_after_external_restore`], for a caller that published its
-    /// last commit and released the write lock before it calls this.
-    ///
-    /// Another connection can commit DDL after that commit. Replacing the shared schema with this
-    /// connection's schema would then hide the other connection's change from every connection
-    /// that opens later, until something forces a reparse. So this reparses first when the
-    /// committed schema cookie differs from the version of this connection's schema. It replaces
-    /// the shared schema only if nothing published a schema since the cookie was read. A commit
-    /// that lands after the replace publishes its own, newer schema.
-    #[cfg(feature = "conn_raw_api")]
-    pub fn publish_schema_after_external_restore_if_current(self: &Arc<Self>) -> Result<()> {
-        const ATTEMPTS: usize = 8;
-        for _ in 0..ATTEMPTS {
-            if self.get_tx_state() != TransactionState::None {
-                return Err(LimboError::Busy);
-            }
-            if self.get_mv_tx().is_some() || self.next_attached_mv_tx().is_some() {
-                return Err(LimboError::Busy);
-            }
-
-            let shared_before = self.db.clone_schema();
-            let schema = self.schema.read().clone();
-            if self.read_committed_schema_cookie()? != schema.schema_version {
-                self.force_reparse_schema_without_publish()?;
-                continue;
-            }
-            let schema = Arc::new(schema.as_ref().try_clone()?);
-            if self.db.replace_schema_if_unchanged(&shared_before, schema) {
-                return Ok(());
-            }
-        }
-        // Other connections kept committing and publishing schemas. Their schemas are newer
-        // than this connection's, so leaving the shared schema alone is correct.
-        tracing::warn!(
-            "schema publish skipped: the shared schema kept changing during {ATTEMPTS} attempts"
-        );
         Ok(())
     }
 
@@ -2714,7 +2576,7 @@ impl Connection {
         };
 
         let mut state_machine = mv_store.commit_tx(tx_id, self, MAIN_DB_ID)?;
-        while let crate::types::IOResult::IO(io) = state_machine.step(mv_store)? {
+        while let IOResult::IO(io) = state_machine.step(mv_store)? {
             io.wait(self.db.io.as_ref())?;
         }
         assert!(state_machine.is_finalized());
@@ -2725,9 +2587,7 @@ impl Connection {
 
     #[cfg(feature = "conn_raw_api")]
     pub fn reload_wal_after_external_restore(&self) -> Result<()> {
-        let encryption_key = self.encryption_key.as_deref().cloned();
-        self.db
-            .reload_wal_after_external_restore_with_encryption_key(encryption_key)
+        self.db.reload_wal_after_external_restore()
     }
 
     /// Enable or disable writing portable logical-change metadata into MVCC
@@ -2741,7 +2601,7 @@ impl Connection {
         let _ = enabled;
     }
 
-    pub(crate) fn portable_logical_changes_enabled(&self) -> bool {
+    pub fn portable_logical_changes_enabled(&self) -> bool {
         #[cfg(feature = "conn_raw_api")]
         {
             self.portable_logical_changes_enabled
@@ -2777,7 +2637,7 @@ impl Connection {
         self.mvcc_log_metadata.read().clone()
     }
 
-    fn clear_mvcc_log_meta(&self) {
+    pub(crate) fn clear_mvcc_log_meta(&self) {
         #[cfg(feature = "conn_raw_api")]
         {
             self.mvcc_log_metadata.write().clear();
@@ -2848,7 +2708,7 @@ impl Connection {
         self.total_changes.fetch_add(num_changes, Ordering::SeqCst);
     }
 
-    pub(crate) fn set_changes(&self, num_changes: i64) {
+    pub fn set_changes(&self, num_changes: i64) {
         self.changes.store(num_changes, Ordering::SeqCst);
     }
 
@@ -2860,10 +2720,10 @@ impl Connection {
         self.total_changes.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn get_cache_size(&self) -> i32 {
+    pub fn get_cache_size(&self) -> i32 {
         self.cache_size.load(Ordering::SeqCst)
     }
-    pub(crate) fn set_cache_size(&self, size: i32) {
+    pub fn set_cache_size(&self, size: i32) {
         self.cache_size.store(size, Ordering::SeqCst);
         self.bump_prepare_context_generation();
     }
@@ -2873,38 +2733,27 @@ impl Connection {
     ) -> crate::sync::RwLockReadGuard<'_, Option<CaptureDataChangesInfo>> {
         self.capture_data_changes.read()
     }
-    pub(crate) fn set_capture_data_changes_info(&self, opts: Option<CaptureDataChangesInfo>) {
+    pub fn set_capture_data_changes_info(&self, opts: Option<CaptureDataChangesInfo>) {
         *self.capture_data_changes.write() = opts;
         self.bump_prepare_context_generation();
     }
-    pub(crate) fn get_cdc_transaction_id(&self) -> i64 {
+    pub fn get_cdc_transaction_id(&self) -> i64 {
         self.cdc_transaction_id.load(Ordering::SeqCst)
     }
-    pub(crate) fn set_cdc_transaction_id(&self, id: i64) {
+    pub fn set_cdc_transaction_id(&self, id: i64) {
         self.cdc_transaction_id.store(id, Ordering::SeqCst);
     }
     pub fn get_page_size(&self) -> PageSize {
-        self.pager.load().get_page_size_unchecked()
+        let value = self.page_size.load(Ordering::SeqCst);
+        PageSize::new_from_header_u16(value).unwrap_or_default()
     }
 
-    /// Starts reading the page size, page count and freelist count of the
-    /// main database, and the size of its MVCC logical log. An embedder uses
-    /// it to measure the database on a user's connection, whatever role the
-    /// user set.
-    pub fn storage_stats(self: &Arc<Connection>) -> StorageStatsRead {
-        StorageStatsRead {
-            connection: self.clone(),
-            statement: None,
-            stats: None,
-        }
-    }
-
-    pub(crate) fn is_closed(&self) -> bool {
+    pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn is_query_only(&self) -> bool {
-        self.query_only.get()
+    pub fn is_query_only(&self) -> bool {
+        self.query_only.load(Ordering::SeqCst)
     }
 
     pub fn get_database_canonical_path(&self) -> String {
@@ -2935,34 +2784,23 @@ impl Connection {
     /// Instead, the new page size is remembered and is used to set the page size when the database
     /// is first created, if it does not already exist when the page_size pragma is issued,
     /// or at the next VACUUM command that is run on the same database connection while not in WAL mode.
-    /// `VACUUM INTO` uses it for the output database even in WAL mode.
-    pub fn reset_page_size(&self, database_id: usize, size: u32) -> Result<()> {
-        if self
-            .get_pager_from_database_index(&database_id)?
-            .encryption_cipher()
-            != CipherMode::None
-        {
-            return Err(LimboError::InvalidArgument(
-                "encrypted database page size is fixed when opening the database".into(),
-            ));
-        }
-        self.next_page_size.store(size, Ordering::SeqCst);
-        if self.get_source_database(database_id).initialized() {
+    pub fn reset_page_size(&self, size: u32) -> Result<()> {
+        if self.db.initialized() {
             return Ok(());
         }
         let Some(size) = PageSize::new(size) else {
             return Ok(());
         };
 
-        let pager = self.get_pager_from_database_index(&database_id)?;
-        pager.set_initial_page_size(size)?;
+        self.pager.load().set_initial_page_size(size)?;
+        self.page_size.store(size.get_raw(), Ordering::SeqCst);
         // MvStore caches a copy of the database header in `global_header`, captured from the
         // pager during bootstrap (before any PRAGMA page_size can run). Propagate the new
         // page size so subsequent transactions and any header lookups see the same value the
         // pager will write to disk; otherwise paths like op_open_ephemeral allocate buffers
         // sized to the connection's page_size but compute usable_space from the stale 4 KiB
         // global header, tripping the btree_init_page assertion.
-        if let Some(mv_store) = self.mv_store_for_db(database_id).as_ref() {
+        if let Some(mv_store) = self.db.get_mv_store().as_ref() {
             mv_store.set_global_page_size(size);
         }
         self.bump_prepare_context_generation();
@@ -3006,47 +2844,6 @@ impl Connection {
         self.auto_commit.load(Ordering::SeqCst)
     }
 
-    /// Sets the times of the client command that is about to run, or clears
-    /// them with `None`. While set, every statement of the command reports
-    /// `times.statement` as its start, and a statement in autocommit mode
-    /// reports `times.transaction` as the start of its transaction, instead
-    /// of the time at which the statement starts. A server calls this when
-    /// it receives a command message that holds several statements.
-    pub fn set_command_times(&self, times: Option<crate::dialect::StatementTimes>) {
-        *self.command_times.write() = times.map(Box::new);
-    }
-
-    /// The times set by `set_command_times`.
-    pub(crate) fn command_times(&self) -> Option<crate::dialect::StatementTimes> {
-        self.command_times.read().as_deref().copied()
-    }
-
-    /// The wall clock now.
-    pub fn current_time_wall_clock(&self) -> WallClockInstant {
-        self.pager.load().io.current_time_wall_clock()
-    }
-
-    /// Turns autocommit off because the user starts a transaction at `now`,
-    /// which PostgreSQL's `now()` then returns until the transaction ends. A
-    /// command that starts several transactions gives them all the start of
-    /// the command.
-    pub(crate) fn start_explicit_transaction(&self, now: WallClockInstant) {
-        let start = self.command_times().map_or(now, |times| times.transaction);
-        *self.explicit_transaction_start.write() = Some(start);
-        self.auto_commit.store(false, Ordering::SeqCst);
-    }
-
-    /// When the open explicit transaction started.
-    pub(crate) fn explicit_transaction_start(&self) -> WallClockInstant {
-        turso_assert!(
-            !self.get_auto_commit(),
-            "only an explicit transaction has a start time"
-        );
-        self.explicit_transaction_start
-            .read()
-            .expect("every explicit transaction starts in start_explicit_transaction")
-    }
-
     /// Mark the active explicit transaction poisoned so COMMIT rolls it back.
     ///
     /// This is used when a write statement under BEGIN is abandoned before it
@@ -3061,7 +2858,7 @@ impl Connection {
     }
 
     /// Clear the poison marker after BEGIN, COMMIT, or ROLLBACK.
-    fn clear_tx_poison(&self) {
+    pub(crate) fn clear_tx_poison(&self) {
         self.poisoned_tx.store(false, Ordering::SeqCst);
     }
 
@@ -3083,7 +2880,9 @@ impl Connection {
         // would deadlock against the schema write lock.
         let mut rows_data: Vec<(String, String, String, i64, Option<String>)> = Vec::new();
         {
-            let mut rows = self.prepare_schema_table_read()?;
+            let mut rows = self
+                .query("SELECT * FROM sqlite_schema")?
+                .expect("query must be parsed to statement");
             rows.run_with_row_callback(|row| {
                 let ty = row.get::<&str>(0)?.to_string();
                 let name = row.get::<&str>(1)?.to_string();
@@ -3101,11 +2900,17 @@ impl Connection {
             // tables/indices/views from initial parse. We only need to pick up
             // entries that previously failed (e.g. virtual tables whose module
             // wasn't loaded yet). "Already exists" errors are expected and skipped.
-            let mut unbuilt = crate::schema::UnbuiltViewsAndIndexes::default();
+            let mut from_sql_indexes = crate::alloc::vec![];
+            let mut automatic_indices = HashMap::default();
+            let mut dbsp_state_roots = HashMap::default();
+            let mut dbsp_state_index_roots = HashMap::default();
+            let mut materialized_view_info = HashMap::default();
 
             let attached_resolver = |name: &str| -> Option<usize> {
-                self.qualifiers
-                    .database_id(&crate::util::normalize_ident(self.ident_rules(), name))
+                self.attached_databases
+                    .read()
+                    .get_database_by_name(&crate::util::normalize_ident(name))
+                    .map(|(idx, _)| idx)
             };
             for (ty, name, table_name, root_page, sql) in &rows_data {
                 match schema.handle_schema_row(
@@ -3115,12 +2920,16 @@ impl Connection {
                     *root_page,
                     sql.as_deref(),
                     &syms,
-                    &mut unbuilt,
+                    &mut from_sql_indexes,
+                    &mut automatic_indices,
+                    &mut dbsp_state_roots,
+                    &mut dbsp_state_index_roots,
+                    &mut materialized_view_info,
                     &attached_resolver,
                     self.db.dialect().as_ref(),
                 ) {
                     Ok(()) => {}
-                    Err(LimboError::DuplicateTable(_)) => {}
+                    Err(LimboError::ParseError(msg)) if msg.contains("already exists") => {}
                     Err(LimboError::ExtensionError(msg)) => {
                         eprintln!("Warning: {msg}");
                     }
@@ -3128,16 +2937,18 @@ impl Connection {
                 }
             }
 
-            // The schema already holds every stored type.
-            match schema.populate_types_views_then_indices(
-                &self.dialect(),
-                &syms,
-                &[],
-                unbuilt,
-                false,
+            match schema.populate_indices(&syms, from_sql_indexes, automatic_indices, false) {
+                Ok(()) => {}
+                Err(LimboError::ParseError(msg)) if msg.contains("already exists") => {}
+                Err(LimboError::ExtensionError(msg)) => eprintln!("Warning: {msg}"),
+                Err(e) => return Err(e),
+            }
+            match schema.populate_materialized_views(
+                materialized_view_info,
+                dbsp_state_roots,
+                dbsp_state_index_roots,
             ) {
                 Ok(()) => {}
-                Err(LimboError::DuplicateTable(_)) => {}
                 Err(LimboError::ExtensionError(msg)) => eprintln!("Warning: {msg}"),
                 Err(e) => return Err(e),
             }
@@ -3152,7 +2963,7 @@ impl Connection {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
         let pragma = format!("PRAGMA {pragma_name}");
-        let mut stmt = self.prepare_sqlite(pragma)?;
+        let mut stmt = self.prepare(pragma)?;
         stmt.run_collect_rows()
     }
 
@@ -3169,25 +2980,13 @@ impl Connection {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
         let pragma = format!("PRAGMA {pragma_name} = {pragma_value}");
-        let mut stmt = self.prepare_sqlite(pragma)?;
+        let mut stmt = self.prepare(pragma)?;
         stmt.run_collect_rows()
-    }
-
-    /// The NaN rule of the database this connection belongs to.
-    pub(crate) fn nan_policy(&self) -> crate::types::NanPolicy {
-        self.db.nan_policy()
     }
 
     /// The SQL dialect of the database this connection belongs to.
     pub fn dialect(&self) -> Arc<dyn crate::Dialect> {
         self.db.dialect()
-    }
-
-    /// The dialect of the database, as a reference. Opcodes call this for
-    /// each row: a clone of the `Arc` and its drop each change the shared
-    /// reference count with an atomic operation.
-    pub(crate) fn dialect_ref(&self) -> &dyn crate::Dialect {
-        self.db.dialect_ref()
     }
 
     pub fn register_internal_vtab<T>(&self, table: T) -> Result<String>
@@ -3212,42 +3011,47 @@ impl Connection {
     }
 
     pub fn attached_database_names(&self) -> Vec<String> {
-        self.qualifiers
-            .attached_databases()
-            .into_iter()
-            .map(|namespace| namespace.name)
+        self.attached_databases
+            .read()
+            .name_to_index
+            .keys()
+            .cloned()
             .collect()
     }
 
-    pub(crate) fn experimental_views_enabled(&self) -> bool {
+    pub fn experimental_views_enabled(&self) -> bool {
         self.db.experimental_views_enabled()
     }
 
-    pub(crate) fn experimental_index_method_enabled(&self) -> bool {
+    pub fn experimental_index_method_enabled(&self) -> bool {
         self.db.experimental_index_method_enabled()
     }
 
-    pub(crate) fn experimental_custom_types_enabled(&self) -> bool {
+    pub fn experimental_custom_types_enabled(&self) -> bool {
         self.db.experimental_custom_types_enabled()
     }
 
-    pub(crate) fn experimental_attach_enabled(&self) -> bool {
+    pub fn experimental_attach_enabled(&self) -> bool {
         self.db.experimental_attach_enabled()
     }
 
-    pub(crate) fn experimental_vacuum_enabled(&self) -> bool {
+    pub fn experimental_vacuum_enabled(&self) -> bool {
         self.db.experimental_vacuum_enabled()
     }
 
-    pub(crate) fn experimental_mvcc_passive_checkpoint_enabled(&self) -> bool {
+    pub fn experimental_mvcc_passive_checkpoint_enabled(&self) -> bool {
         self.db.experimental_mvcc_passive_checkpoint_enabled()
     }
 
-    pub(crate) fn experimental_multiprocess_wal_enabled(&self) -> bool {
+    pub fn experimental_multiprocess_wal_enabled(&self) -> bool {
         self.db.experimental_multiprocess_wal_enabled()
     }
 
-    pub(crate) fn experimental_without_rowid_enabled(&self) -> bool {
+    pub fn experimental_generated_columns_enabled(&self) -> bool {
+        self.db.experimental_generated_columns_enabled()
+    }
+
+    pub fn experimental_without_rowid_enabled(&self) -> bool {
         self.db.experimental_without_rowid_enabled()
     }
 
@@ -3284,7 +3088,6 @@ impl Connection {
                     "yield injector should be empty before installing a new one"
                 );
                 *slot = Some(injector);
-                crate::mvcc::yield_hooks::count_installed_injector(true);
             }
             None => {
                 turso_assert!(
@@ -3292,7 +3095,6 @@ impl Connection {
                     "yield injector should be installed before it is cleared"
                 );
                 *slot = None;
-                crate::mvcc::yield_hooks::count_installed_injector(false);
             }
         }
     }
@@ -3312,7 +3114,6 @@ impl Connection {
                     "failure injector should be empty before installing a new one"
                 );
                 *slot = Some(injector);
-                crate::mvcc::yield_hooks::count_installed_injector(true);
             }
             None => {
                 turso_assert!(
@@ -3320,7 +3121,6 @@ impl Connection {
                     "failure injector should be installed before it is cleared"
                 );
                 *slot = None;
-                crate::mvcc::yield_hooks::count_installed_injector(false);
             }
         }
     }
@@ -3352,7 +3152,22 @@ impl Connection {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
         let pragma = format!("PRAGMA {pragma_name}({pragma_value})");
-        self.prepare_sqlite(pragma)?.run_collect_rows()
+        let mut stmt = self.prepare(pragma)?;
+        let mut results = Vec::new();
+        loop {
+            match stmt.step()? {
+                vdbe::StepResult::Row => {
+                    let row: Vec<Value> = stmt.row().unwrap().get_values().cloned().collect();
+                    results.push(row);
+                }
+                vdbe::StepResult::Interrupt | vdbe::StepResult::Busy => {
+                    return Err(LimboError::Busy);
+                }
+                _ => break,
+            }
+        }
+
+        Ok(results)
     }
 
     #[inline]
@@ -3407,11 +3222,11 @@ impl Connection {
         }
     }
 
-    pub(crate) fn is_db_initialized(&self) -> bool {
+    pub fn is_db_initialized(&self) -> bool {
         self.db.initialized()
     }
 
-    pub fn get_pager_from_database_index(&self, index: &usize) -> Result<Arc<Pager>> {
+    pub(crate) fn get_pager_from_database_index(&self, index: &usize) -> Result<Arc<Pager>> {
         match *index {
             crate::MAIN_DB_ID => Ok(self.pager.load().clone()),
             crate::TEMP_DB_ID => {
@@ -3439,13 +3254,29 @@ impl Connection {
         }
     }
 
+    /// Get the database name for a given database index.
+    /// Returns "main" for index 0, "temp" for index 1, and the alias for attached databases.
+    pub(crate) fn get_database_name_by_index(&self, index: usize) -> Option<String> {
+        match index {
+            MAIN_DB_ID => Some("main".to_string()),
+            TEMP_DB_ID => Some("temp".to_string()),
+            _ => self.attached_databases.read().get_name_by_index(index),
+        }
+    }
+
     /// Get the database id for a schema name ("main", "temp", or an attached db alias).
-    pub fn get_database_id_by_name(&self, name: &str) -> Result<usize> {
-        self.current_qualifiers()
-            .database_id(&crate::util::normalize_ident(self.ident_rules(), name))
-            .ok_or_else(|| LimboError::UndefinedDatabase {
-                name: name.to_string(),
-            })
+    pub(crate) fn get_database_id_by_name(&self, name: &str) -> Result<usize> {
+        let normalized: String = crate::util::normalize_ident(name);
+        match normalized.as_str() {
+            "main" => Ok(MAIN_DB_ID),
+            "temp" => Ok(TEMP_DB_ID),
+            _ => self
+                .attached_databases
+                .read()
+                .get_database_by_name(&normalized)
+                .map(|(idx, _)| idx)
+                .ok_or_else(|| LimboError::InvalidArgument(format!("no such database: {name}"))),
+        }
     }
 
     /// Get the Database object for a given database id.
@@ -3468,15 +3299,472 @@ impl Connection {
     }
 
     pub(crate) fn is_attached(&self, alias: &str) -> bool {
-        self.qualifiers
-            .attached_databases()
-            .iter()
-            .any(|namespace| namespace.name == alias)
+        self.attached_databases
+            .read()
+            .name_to_index
+            .contains_key(alias)
+    }
+
+    /// Returns the reserved-space value inherited from the main connection's pager.
+    /// (This reads the main database pager, not the pager of db to be attached)
+    fn inherited_reserved_space_for_fresh_attach(&self) -> u8 {
+        let pager = self.pager.load();
+        pager
+            .get_reserved_space()
+            .unwrap_or_else(|| pager.io_ctx.read().get_reserved_space_bytes())
+    }
+
+    /// Returns the minimum reserved space required by the attached pager's own IO context.
+    /// This is used as a floor so inherited or explicit values cannot undercut the attached DB.
+    fn minimum_reserved_space_for_fresh_attach(pager: &Pager) -> u8 {
+        pager
+            .get_reserved_space()
+            .unwrap_or(0)
+            .max(pager.io_ctx.read().get_reserved_space_bytes())
+    }
+
+    fn database_has_existing_wal_state(db: &Database) -> bool {
+        let shared_wal = db.shared_wal.read();
+        shared_wal.page_size() != 0 || shared_wal.last_checksum_and_max_frame().1 != 0
+    }
+
+    fn install_database_wal_on_pager(db: &Arc<Database>, pager: &mut Arc<Pager>) {
+        let shared_wal = db.shared_wal.clone();
+        let last_checksum_and_max_frame = shared_wal.read().last_checksum_and_max_frame();
+        let wal = Arc::new(crate::storage::wal::WalFile::new(
+            db.io.clone(),
+            shared_wal,
+            last_checksum_and_max_frame,
+            db.buffer_pool.clone(),
+        ));
+
+        let pager = Arc::get_mut(pager)
+            .expect("fresh attached pager must not be shared before bootstrap or publication");
+        pager.set_wal(wal);
+    }
+
+    fn set_mvcc_journal_mode_fresh_db(pager: &Pager) -> Result<()> {
+        turso_assert!(!pager.db_initialized());
+        pager.set_initial_journal_version(crate::storage::sqlite3_ondisk::Version::Mvcc)
+    }
+
+    fn validate_attach_target(db: &Database, is_fresh: bool, alias: &str) -> Result<()> {
+        if is_fresh && Self::database_has_existing_wal_state(db) {
+            return Err(LimboError::InvalidArgument(format!(
+                "cannot attach database '{alias}': main database file is uninitialized but WAL state exists"
+            )));
+        }
+
+        if is_fresh && db.is_readonly() {
+            return Err(LimboError::InvalidArgument(format!(
+                "cannot attach database '{alias}': fresh read-only databases cannot be initialized during attach"
+            )));
+        }
+        Ok(())
+    }
+
+    fn apply_page_layout_to_fresh_attach_db(
+        &self,
+        alias: &str,
+        attached_db_pager: &Pager,
+        reserved_space: Option<u8>,
+    ) -> Result<()> {
+        let target_page_size = self.get_page_size();
+        let attached_min_reserved_space =
+            Self::minimum_reserved_space_for_fresh_attach(attached_db_pager);
+        let target_reserved_space = match reserved_space {
+            Some(space) => {
+                // this happens reserved_space is explicitly passed along with encryption or checksum
+                if space < attached_min_reserved_space {
+                    return Err(LimboError::InvalidArgument(format!(
+                        "cannot attach database '{alias}': reserved space {space} is smaller than attached database minimum {attached_min_reserved_space}"
+                    )));
+                }
+                Some(space)
+            }
+            None => Some(
+                self.inherited_reserved_space_for_fresh_attach()
+                    .max(attached_min_reserved_space),
+            ),
+        };
+
+        attached_db_pager.set_initial_page_size(target_page_size)?;
+        if let Some(reserved_space) = target_reserved_space {
+            attached_db_pager.set_reserved_space_bytes(reserved_space);
+        }
+        Ok(())
+    }
+
+    fn reject_initialized_attach_mismatches(
+        &self,
+        alias: &str,
+        db: &Database,
+        pager: &Pager,
+    ) -> Result<()> {
+        // Reject incompatible journal modes for initialized attached databases:
+        // we cannot silently convert the header (the user may have attached read-only).
+        if self.mvcc_enabled() != db.mvcc_enabled() {
+            let main_mode = if self.mvcc_enabled() { "MVCC" } else { "WAL" };
+            let attached_mode = if db.mvcc_enabled() { "MVCC" } else { "WAL" };
+            return Err(LimboError::InvalidArgument(format!(
+                "cannot attach database '{alias}': main database uses {main_mode} journal mode \
+                 but attached database uses {attached_mode}. Both must use the same journal mode."
+            )));
+        }
+
+        // Reject mismatched page sizes: ephemeral tables and cross-database
+        // operations assume a uniform page size across all attached databases.
+        let main_pager = self.pager.load();
+        if let (Some(main_ps), Some(attached_ps)) =
+            (main_pager.get_page_size(), pager.get_page_size())
+        {
+            if main_ps != attached_ps {
+                return Err(LimboError::InvalidArgument(format!(
+                    "cannot attach database '{alias}': page size mismatch \
+                     (main={main_ps:?}, attached={attached_ps:?})"
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn reject_unsupported_fresh_mvcc_attach_durable_storage(
+        &self,
+        alias: &str,
+        db: &Database,
+        attached_is_fresh: bool,
+    ) -> Result<()> {
+        if attached_is_fresh
+            && self.mvcc_enabled()
+            && self.db.durable_storage.is_some()
+            && db.durable_storage.is_none()
+        {
+            return Err(LimboError::InvalidArgument(format!(
+                "cannot attach database '{alias}': fresh MVCC attach does not support inheriting custom durable storage"
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Attach a database file with the given alias name
+    #[cfg(not(feature = "fs"))]
+    pub(crate) fn attach_database(
+        &self,
+        _path: &str,
+        _alias: &str,
+        _state: &mut AttachDatabaseState,
+    ) -> IOResultOr<()> {
+        Err(LimboError::InvalidArgument(
+            "attach not available in this build (no-fs)".to_string(),
+        ))
+    }
+
+    #[cfg(not(feature = "fs"))]
+    pub(crate) fn attach_database_with_config(
+        &self,
+        _path: &str,
+        _alias: &str,
+        _reserved_space: Option<u8>,
+        _state: &mut AttachDatabaseState,
+    ) -> IOResultOr<()> {
+        // File-backed ATTACH is unavailable without `fs`, so pre-initialization
+        // page-layout overrides are also unsupported in this build.
+        self.attach_database(_path, _alias, _state)
+    }
+
+    /// Attach a database file with the given alias name
+    #[cfg(feature = "fs")]
+    pub(crate) fn attach_database(
+        &self,
+        path: &str,
+        alias: &str,
+        state: &mut AttachDatabaseState,
+    ) -> IOResultOr<()> {
+        self.attach_database_with_config(path, alias, None, state)
+    }
+
+    /// Attach a database file with an optional pre-initialization reserved-space override.
+    #[cfg(feature = "fs")]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn attach_database_with_config(
+        &self,
+        path: &str,
+        alias: &str,
+        reserved_space: Option<u8>,
+        state: &mut AttachDatabaseState,
+    ) -> IOResultOr<()> {
+        loop {
+            match state {
+                AttachDatabaseState::Start => {
+                    if self.is_closed() {
+                        return Err(
+                            LimboError::InternalError("Connection closed".to_string()).into()
+                        );
+                    }
+
+                    if self.is_attached(alias) {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "database {alias} is already in use"
+                        ))
+                        .into());
+                    }
+
+                    if alias.eq_ignore_ascii_case("main") || alias.eq_ignore_ascii_case("temp") {
+                        return Err(LimboError::InvalidArgument(format!(
+                            "reserved name {alias} is already in use"
+                        ))
+                        .into());
+                    }
+                    if self.pager.load().has_external_page_codec() {
+                        return Err(LimboError::InvalidArgument(
+                            "ATTACH is unsupported for connections using an external page codec"
+                                .to_string(),
+                        )
+                        .into());
+                    }
+
+                    let db_opts = DatabaseOpts::new()
+                        .with_views(self.db.experimental_views_enabled())
+                        .with_custom_types(self.db.experimental_custom_types_enabled())
+                        .with_index_method(self.db.experimental_index_method_enabled())
+                        .with_vacuum(self.db.experimental_vacuum_enabled())
+                        .with_generated_columns(self.db.experimental_generated_columns_enabled())
+                        .with_without_rowid(self.db.experimental_without_rowid_enabled());
+                    let is_memory_db = is_memory_like(path);
+                    let io: Arc<dyn IO> = if is_memory_db {
+                        Arc::new(MemoryIO::new())
+                    } else if self.db.is_in_memory_db() {
+                        Database::io_for_path(path)?
+                    } else {
+                        self.db.io.clone()
+                    };
+                    let main_db_flags = self.db.open_flags;
+                    let (db, encryption_opts) = Self::from_uri_attached(
+                        path,
+                        db_opts,
+                        main_db_flags,
+                        io,
+                        self.db.dialect(),
+                    )?;
+                    let attached_is_fresh = !db.initialized();
+                    if !is_memory_db {
+                        Self::validate_attach_target(&db, attached_is_fresh, alias)?;
+                    }
+                    self.reject_unsupported_fresh_mvcc_attach_durable_storage(
+                        alias,
+                        &db,
+                        attached_is_fresh,
+                    )?;
+
+                    let encryption_key = if let Some(ref enc) = encryption_opts {
+                        Some(EncryptionKey::from_hex_string(&enc.hexkey)?)
+                    } else {
+                        None
+                    };
+
+                    *state = AttachDatabaseState::Init(Box::new(AttachDatabaseInitState {
+                        alias: alias.to_string(),
+                        reserved_space,
+                        db,
+                        attached_is_fresh,
+                        encryption_key,
+                        init_st: crate::InitState::default(),
+                    }));
+                }
+                AttachDatabaseState::Init(init) => {
+                    let mut pager = Arc::new(crate::return_if_io!(init.db._init_nonblock(
+                        &mut init.init_st,
+                        init.encryption_key.as_ref(),
+                        None,
+                    )));
+
+                    if !init.attached_is_fresh {
+                        self.reject_initialized_attach_mismatches(&init.alias, &init.db, &pager)?;
+                        *state = AttachDatabaseState::Publish {
+                            alias: init.alias.clone(),
+                            db: init.db.clone(),
+                            pager,
+                        };
+                        continue;
+                    }
+
+                    self.apply_page_layout_to_fresh_attach_db(
+                        &init.alias,
+                        &pager,
+                        init.reserved_space,
+                    )?;
+
+                    if self.mvcc_enabled() && !init.db.mvcc_enabled() {
+                        Self::set_mvcc_journal_mode_fresh_db(&pager)?;
+                        Self::install_database_wal_on_pager(&init.db, &mut pager);
+                        let enc_ctx = pager.io_ctx.read().encryption_context().cloned();
+                        let mv_store = journal_mode::open_mv_store(
+                            init.db.io.clone(),
+                            &init.db.path,
+                            init.db.open_flags,
+                            init.db.durable_storage.clone(),
+                            enc_ctx,
+                            init.db.allocators.mv_store.clone(),
+                            init.db.experimental_mvcc_passive_checkpoint_enabled(),
+                        )?;
+                        init.db.mv_store.store(Some(mv_store));
+                        *state = AttachDatabaseState::Bootstrap(Box::new(
+                            AttachDatabaseBootstrapState {
+                                alias: init.alias.clone(),
+                                db: init.db.clone(),
+                                pager,
+                                encryption_key: init.encryption_key.take(),
+                                bootstrap_conn: None,
+                                bootstrap_st: crate::mvcc::database::BootstrapState::default(),
+                            },
+                        ));
+                    } else {
+                        *state = AttachDatabaseState::Publish {
+                            alias: init.alias.clone(),
+                            db: init.db.clone(),
+                            pager,
+                        };
+                    }
+                }
+                AttachDatabaseState::Bootstrap(bootstrap) => {
+                    if bootstrap.bootstrap_conn.is_none() {
+                        let default_cache_size = match bootstrap
+                            .pager
+                            .with_header(|header| header.default_page_cache_size)
+                        {
+                            Ok(IOResult::Done(default_cache_size)) => default_cache_size.get(),
+                            Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
+                            Err(_) => 0,
+                        };
+                        bootstrap.bootstrap_conn =
+                            Some(bootstrap.db._connect_with_pager_and_default_cache_size(
+                                true,
+                                bootstrap.pager.clone(),
+                                bootstrap.encryption_key.take(),
+                                default_cache_size,
+                            )?);
+                    }
+
+                    let mv_store_guard = bootstrap.db.get_mv_store();
+                    let Some(mv_store) = mv_store_guard.as_ref() else {
+                        return Err(LimboError::InternalError(
+                            "fresh MVCC attach missing MV store".to_string(),
+                        )
+                        .into());
+                    };
+                    crate::return_if_io!(mv_store.bootstrap_nonblock(
+                        bootstrap
+                            .bootstrap_conn
+                            .as_ref()
+                            .expect("bootstrap connection initialized above"),
+                        &mut bootstrap.bootstrap_st,
+                    ));
+
+                    *state = AttachDatabaseState::Publish {
+                        alias: bootstrap.alias.clone(),
+                        db: bootstrap.db.clone(),
+                        pager: bootstrap.pager.clone(),
+                    };
+                }
+                AttachDatabaseState::Publish { alias, db, pager } => {
+                    self.has_non_main_pagers.store(true, Ordering::Release);
+                    self.attached_databases.write().insert(
+                        alias.as_str(),
+                        db.clone(),
+                        pager.clone(),
+                    );
+                    self.bump_prepare_context_generation();
+                    *state = AttachDatabaseState::Done;
+                    return Ok(IOResult::Done(()));
+                }
+                AttachDatabaseState::Done => {
+                    return Err(LimboError::InternalError(
+                        "attach_database called after completion".to_string(),
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+
+    // Detach a database by alias name
+    pub(crate) fn detach_database(&self, alias: &str) -> Result<()> {
+        if self.is_closed() {
+            return Err(LimboError::InternalError("Connection closed".to_string()));
+        }
+
+        if alias == "main" || alias == "temp" {
+            return Err(LimboError::InvalidArgument(format!(
+                "cannot detach database: {alias}"
+            )));
+        }
+
+        // Look up the database index first, then rollback any MVCC transaction
+        // *before* removing the database from the catalog.  mv_store_for_db
+        // and get_pager_from_database_index read `attached_databases`, so we
+        // must not hold the write lock during the rollback.
+        let database_id = {
+            let attached_dbs = self.attached_databases.read();
+            match attached_dbs.name_to_index.get(alias).copied() {
+                Some(id) => id,
+                None => {
+                    return Err(LimboError::InvalidArgument(format!(
+                        "no such database: {alias}"
+                    )));
+                }
+            }
+        };
+
+        // Rollback any active transaction on this database before detaching.
+        // After the Database is removed from the catalog, the MvStore / Pager
+        // become unreachable and the transaction would leak forever.
+        let pager = self
+            .get_pager_from_database_index(&database_id)
+            .expect("attached database should always have a pager");
+
+        if pager.holds_read_lock() || pager.holds_write_lock() {
+            return Err(LimboError::InvalidArgument(format!(
+                "database {alias} is locked"
+            )));
+        }
+
+        if let Some((tx_id, _mode)) = self.get_mv_tx_for_db(database_id) {
+            if let Some(mv_store) = self.mv_store_for_db(database_id) {
+                mv_store.rollback_tx(tx_id, pager.clone(), self, database_id);
+                pager.end_read_tx();
+            }
+            self.set_mv_tx_for_db(database_id, None);
+        } else {
+            // Non-MVCC attached DB (e.g. :memory:) — rollback WAL state.
+            pager.rollback_attached();
+        }
+
+        // Remove from catalog. The write lock must be released before
+        // acquiring database_schemas.write() to maintain consistent lock
+        // ordering (attached_databases before database_schemas).
+        {
+            let mut attached_dbs = self.attached_databases.write();
+            attached_dbs.remove(alias);
+        }
+
+        // Invalidate the cached schema for this database index so that a future
+        // ATTACH reusing the same index won't see stale schema entries.
+        self.database_schemas.write().remove(&database_id);
+        self.bump_prepare_context_generation();
+
+        Ok(())
     }
 
     /// List all attached database aliases
     pub fn list_attached_databases(&self) -> Vec<String> {
-        self.attached_database_names()
+        self.attached_databases
+            .read()
+            .name_to_index
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// Invoke `f` with a slice of all non-main database (index, pager) pairs
@@ -3539,7 +3827,7 @@ impl Connection {
         let entry = attached_dbs
             .index_to_data
             .get(&database_id)
-            .expect("Database ID should be valid after resolve_namespace");
+            .expect("Database ID should be valid after resolve_database_id");
         let schema = entry.db.schema.lock().clone();
         schema
     }
@@ -3569,284 +3857,8 @@ impl Connection {
         &self.attached_databases
     }
 
-    /// The database and the pager of the database attached as `alias`.
-    #[cfg(feature = "test_helper")]
-    pub fn attached_database(&self, alias: &str) -> Option<(Arc<Database>, Arc<Pager>)> {
-        let index = self.qualifiers.database_id(alias)?;
-        let catalog = self.attached_databases.read();
-        let entry = catalog.index_to_data.get(&index)?;
-        Some((entry.db.clone(), entry.pager.clone()))
-    }
-
-    /// The address of the schema the connection uses for `database`: "main",
-    /// "temp" or the alias of an attached database. It changes when the
-    /// schema is copied.
-    #[cfg(feature = "test_helper")]
-    pub fn schema_address(&self, database: &str) -> usize {
-        let database_id = self
-            .qualifier(database)
-            .expect("the database is attached")
-            .database_id();
-        match database_id {
-            crate::MAIN_DB_ID => Arc::as_ptr(&self.schema.read()) as usize,
-            crate::TEMP_DB_ID => Arc::as_ptr(
-                &self
-                    .temp
-                    .database
-                    .read()
-                    .as_ref()
-                    .expect("the temp database is open")
-                    .db
-                    .schema
-                    .lock(),
-            ) as usize,
-            _ => Arc::as_ptr(&self.database_schemas.read()[&database_id]) as usize,
-        }
-    }
-
-    /// The qualifiers the connection accepts, as of the schema it has: its
-    /// databases and the namespaces of its main database.
-    pub(crate) fn current_qualifiers(&self) -> Qualifiers {
-        self.maybe_update_schema();
-        let schema = self.schema.read().clone();
-        self.qualifiers(&schema).into_owned()
-    }
-
-    /// The qualifiers the connection accepts as of `schema`, the main
-    /// database's schema: its databases and the namespaces of `schema`.
-    /// They are the connection's own when `schema` has no namespaces.
-    pub(crate) fn qualifiers(&self, schema: &Schema) -> Cow<'_, Qualifiers> {
-        if schema.namespaces().next().is_none() {
-            return Cow::Borrowed(&self.qualifiers);
-        }
-        Cow::Owned(self.qualifiers.with_namespaces(schema.namespaces()))
-    }
-
-    /// Adds `qualifier`, so that `name.t` names the objects of the
-    /// namespace it refers to.
-    #[turso_macros::spec(
-        captures: self.prepare_context_generation() as old_generation,
-        ensures: |_| self.prepare_context_generation() > old_generation,
-    )]
-    pub(crate) fn add_qualifier(&self, qualifier: Qualifier) {
-        self.qualifiers.add(qualifier);
-        self.bump_prepare_context_generation();
-    }
-
-    /// Removes the qualifier `name` and returns the database it referred to.
-    #[turso_macros::spec(
-        captures: self.prepare_context_generation() as old_generation,
-        ensures: |_| self.prepare_context_generation() > old_generation,
-    )]
-    pub(crate) fn remove_qualifier(&self, name: &str) -> Option<usize> {
-        let database_id = self.qualifiers.remove(name);
-        self.bump_prepare_context_generation();
-        database_id
-    }
-
-    /// Creates namespace `name` in the main database, as DDL of the
-    /// connection's transaction, and returns it. The schema keeps the
-    /// objects of the namespace under its id, so `name` can be anything
-    /// that no namespace is called yet.
-    pub fn create_namespace(self: &Arc<Self>, name: &str) -> Result<Qualifier> {
-        let statement = crate::ast::Stmt::CreateSchema {
-            name: crate::ast::Name::exact(name.to_string()),
-        };
-        self.prepare_ast_stmt(statement)?.run_ignore_rows()?;
-        let namespace = self
-            .current_qualifiers()
-            .get(name)
-            .expect("CREATE SCHEMA added the namespace");
-        Ok(namespace)
-    }
-
-    /// Drops namespace `name` from the main database, as DDL of the
-    /// connection's transaction. Its objects stay stored under its id, so
-    /// the caller drops them first.
-    pub fn drop_namespace(self: &Arc<Self>, name: &str) -> Result<()> {
-        if self
-            .current_qualifiers()
-            .get(name)
-            .is_none_or(|namespace| namespace.is_database())
-        {
-            return Err(LimboError::InvalidArgument(format!(
-                "no such namespace: {name}"
-            )));
-        }
-        let statement = crate::ast::Stmt::DropSchema {
-            name: crate::ast::Name::exact(name.to_string()),
-        };
-        self.prepare_ast_stmt(statement)?.run_ignore_rows()
-    }
-
-    /// Prepares a statement that a frontend built as an AST, such as CREATE
-    /// SCHEMA, DROP SCHEMA or GRANT. No dialect parses their text, so
-    /// preparing the statement again, after another connection changes the
-    /// schema, translates the AST itself.
-    pub fn prepare_ast_stmt(self: &Arc<Self>, statement: crate::ast::Stmt) -> Result<Statement> {
-        self.prepare_ast_stmt_with_origin(statement, StatementOrigin::Root)
-    }
-
-    /// Prepares `statement`, a statement of `origin` that its maker built as
-    /// an AST. See [`Self::prepare_ast_stmt`].
-    pub(crate) fn prepare_ast_stmt_with_origin(
-        self: &Arc<Self>,
-        statement: crate::ast::Stmt,
-        origin: StatementOrigin,
-    ) -> Result<Statement> {
-        let sql = statement.to_string();
-        let cmd = crate::ast::Cmd::Stmt(statement);
-        let mut stmt = self.prepare_cmd_with_input_and_origin(cmd.clone(), &sql, origin)?;
-        stmt.reprepare_from(cmd);
-        Ok(stmt)
-    }
-
-    /// The name of the namespace that is the whole of database `database_id`.
-    pub fn namespace_name(&self, database_id: usize) -> Option<String> {
-        self.qualifiers
-            .of_database(database_id)
-            .map(|namespace| namespace.name)
-    }
-
-    /// The qualifier `name`. `name` is normalized.
-    pub fn qualifier(&self, name: &str) -> Option<Qualifier> {
-        self.current_qualifiers().get(name)
-    }
-
-    /// Sets the namespace names that a name without a namespace is looked
-    /// up through, in order, or None for the default: main, then the other
-    /// databases by id. Names that do not exist are skipped when a name is
-    /// looked up. Prepared statements compile again with the new search
-    /// path when they next run.
-    #[turso_macros::spec(
-        captures: self.prepare_context_generation() as old_generation,
-        ensures: |_| self.prepare_context_generation() > old_generation,
-    )]
-    pub fn set_search_path(&self, search_path: Option<Vec<String>>) {
-        *self.search_path.write() = search_path;
-        self.bump_prepare_context_generation();
-    }
-
-    /// The search path set with [`Connection::set_search_path`].
-    pub fn search_path(&self) -> Option<Vec<String>> {
-        self.search_path.read().clone()
-    }
-
-    /// The namespaces that a name without a namespace is looked up in, in
-    /// order. The first one is where CREATE puts an object whose name has
-    /// no namespace. As for a statement, a namespace of the main database
-    /// that the current role has no USAGE on is left out.
-    pub fn search_order(&self) -> Vec<Qualifier> {
-        let mut order = self
-            .current_qualifiers()
-            .search_order(self.search_path.read().as_deref());
-        let role = self.current_role();
-        let dialect = self.db.dialect();
-        self.with_schema(MAIN_DB_ID, |schema| {
-            if dialect.role_is_superuser(schema, role) {
-                return;
-            }
-            order.retain(|namespace| {
-                role_may_use_namespace(&*dialect, schema, namespace.target, role)
-            });
-        });
-        order
-    }
-
-    pub fn session_role(&self) -> RoleId {
-        self.session_role
-    }
-
-    pub fn current_role(&self) -> RoleId {
-        *self.current_role.read()
-    }
-
-    /// Whether the current role passes every privilege check. Outside a
-    /// transaction, this sees role changes that other connections committed.
-    pub fn current_role_is_superuser(&self) -> bool {
-        self.maybe_update_schema();
-        let role = self.current_role();
-        self.with_schema(MAIN_DB_ID, |schema| {
-            self.db.dialect().role_is_superuser(schema, role)
-        })
-    }
-
-    /// Whether CREATE TABLE IF NOT EXISTS of `tbl_name`, a table that is not
-    /// temporary, does nothing because a relation already has the name, as
-    /// the statement decides it when it is prepared. An error is the error
-    /// that the statement gives first, such as a missing privilege. Outside
-    /// a transaction, this sees what other connections committed.
-    pub fn create_table_if_not_exists_is_noop(
-        self: &Arc<Self>,
-        tbl_name: &ast::QualifiedName,
-    ) -> Result<bool> {
-        self.maybe_update_schema();
-        translate::create_table_if_not_exists_is_noop(self, tbl_name)
-    }
-
-    /// Fails as DROP TABLE or DROP VIEW of relation `name` of `namespace`
-    /// fails when the current role may not act as its owner. `object` names
-    /// the relation in the refusal. Outside a transaction, this sees role
-    /// changes that other connections committed.
-    pub fn check_drop_privilege(
-        self: &Arc<Self>,
-        namespace: NamespaceRef,
-        name: &str,
-        object: crate::security::permission::Object,
-    ) -> Result<()> {
-        self.maybe_update_schema();
-        translate::check_drop_privilege(self, namespace, name, object)
-    }
-
-    /// Fails as TRUNCATE of table `name` of `namespace` fails when the
-    /// current role has no TRUNCATE privilege on it. Outside a transaction,
-    /// this sees role changes that other connections committed.
-    pub fn check_truncate_privilege(
-        self: &Arc<Self>,
-        namespace: NamespaceRef,
-        name: &str,
-    ) -> Result<()> {
-        self.maybe_update_schema();
-        translate::check_truncate_privilege(self, namespace, name)
-    }
-
-    /// Whether the current role may read the value of `sequence` of
-    /// `namespace`, which needs SELECT or USAGE on it, as in PostgreSQL.
-    pub fn may_read_sequence(&self, namespace: NamespaceRef, sequence: &str) -> bool {
-        if namespace.database_id != MAIN_DB_ID || self.current_role_is_superuser() {
-            return true;
-        }
-        let role = self.current_role();
-        let dialect = self.dialect();
-        self.with_schema(MAIN_DB_ID, |schema| {
-            [ast::Privilege::Select, ast::Privilege::Usage]
-                .into_iter()
-                .any(|privilege| {
-                    dialect.role_has_relation_privilege(
-                        schema,
-                        namespace.id,
-                        sequence,
-                        role,
-                        privilege,
-                    )
-                })
-        })
-    }
-
-    /// Statements prepared under the previous role are prepared again, because
-    /// a statement is compiled for one role: the checks that run when it is
-    /// prepared, and the row-level security that limits it, are of that role.
-    #[turso_macros::spec(
-        captures: self.prepare_context_generation() as old_generation,
-        ensures: |_| self.prepare_context_generation() > old_generation,
-    )]
-    pub fn set_current_role(&self, role: RoleId) {
-        *self.current_role.write() = role;
-        self.bump_prepare_context_generation();
-    }
-
     /// Access schema for a database using a closure pattern to avoid cloning
-    pub fn with_schema<T>(&self, database_id: usize, f: impl FnOnce(&Schema) -> T) -> T {
+    pub(crate) fn with_schema<T>(&self, database_id: usize, f: impl FnOnce(&Schema) -> T) -> T {
         match database_id {
             crate::MAIN_DB_ID => {
                 let schema = self.schema.read();
@@ -3907,14 +3919,13 @@ impl Connection {
 
         // Add attached databases
         let attached_dbs = self.attached_databases.read();
-        for namespace in self.qualifiers.attached_databases() {
-            let seq_number = namespace.database_id();
+        for (alias, &seq_number) in attached_dbs.name_to_index.iter() {
             let file_path = if let Some(entry) = attached_dbs.index_to_data.get(&seq_number) {
                 Self::get_canonical_path_for_database(&entry.db)
             } else {
                 String::new()
             };
-            databases.push((seq_number, namespace.name, file_path));
+            databases.push((seq_number, alias.clone(), file_path));
         }
 
         // Sort by sequence number to ensure consistent ordering
@@ -3926,131 +3937,72 @@ impl Connection {
         self.pager.load().clone()
     }
 
-    pub(crate) fn get_query_only(&self) -> bool {
+    pub fn get_query_only(&self) -> bool {
         self.is_query_only()
     }
 
     pub fn set_query_only(&self, value: bool) {
-        self.set_compiled_flag(CompiledSetting::QueryOnly, value);
-    }
-
-    pub fn is_tx_read_only(&self) -> bool {
-        self.tx_read_only.get()
-    }
-
-    pub fn set_tx_read_only(&self, value: bool) {
-        self.set_compiled_flag(CompiledSetting::TxReadOnly, value);
+        self.query_only.store(value, Ordering::SeqCst);
+        self.bump_prepare_context_generation();
     }
 
     pub fn set_vdbe_trace(&self, value: bool) {
         self.vdbe_trace.store(value, Ordering::SeqCst);
     }
 
-    pub(crate) fn get_vdbe_trace(&self) -> bool {
+    pub fn get_vdbe_trace(&self) -> bool {
         self.vdbe_trace.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn get_dml_require_where(&self) -> bool {
-        self.dml_require_where.get()
+    pub fn get_dml_require_where(&self) -> bool {
+        self.dml_require_where.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn get_fts_merge_threshold(&self) -> i64 {
+    pub fn get_fts_merge_threshold(&self) -> i64 {
         self.fts_merge_threshold.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn set_fts_merge_threshold(&self, value: i64) {
+    pub fn set_fts_merge_threshold(&self, value: i64) {
         self.fts_merge_threshold.store(value, Ordering::SeqCst);
     }
 
     pub fn set_dml_require_where(&self, value: bool) {
-        self.set_compiled_flag(CompiledSetting::RequireWhere, value);
+        self.dml_require_where.store(value, Ordering::SeqCst);
     }
 
-    pub(crate) fn get_count_changes(&self) -> bool {
-        self.count_changes.get()
+    pub fn get_count_changes(&self) -> bool {
+        self.count_changes.load(Ordering::SeqCst)
     }
 
     pub fn set_count_changes(&self, value: bool) {
-        self.set_compiled_flag(CompiledSetting::CountChanges, value);
+        self.count_changes.store(value, Ordering::SeqCst);
     }
 
     pub fn get_dqs_dml(&self) -> bool {
-        self.dqs_dml.get()
+        self.dqs_dml.load(Ordering::SeqCst)
     }
 
     pub fn set_dqs_dml(&self, value: bool) {
-        self.set_compiled_flag(CompiledSetting::DqsDml, value);
+        self.dqs_dml.store(value, Ordering::SeqCst);
+        self.bump_prepare_context_generation();
     }
 
-    pub(crate) fn get_full_column_names(&self) -> bool {
-        self.full_column_names.get()
+    pub fn get_full_column_names(&self) -> bool {
+        self.full_column_names.load(Ordering::SeqCst)
     }
 
     pub fn set_full_column_names(&self, value: bool) {
-        self.set_compiled_flag(CompiledSetting::FullColumnNames, value);
+        self.full_column_names.store(value, Ordering::SeqCst);
+        self.bump_prepare_context_generation();
     }
 
-    pub(crate) fn get_short_column_names(&self) -> bool {
-        self.short_column_names.get()
+    pub fn get_short_column_names(&self) -> bool {
+        self.short_column_names.load(Ordering::SeqCst)
     }
 
     pub fn set_short_column_names(&self, value: bool) {
-        self.set_compiled_flag(CompiledSetting::ShortColumnNames, value);
-    }
-
-    /// Set a setting that the compiler reads, through the Rust API. A change
-    /// increments the prepare generation, so that a statement prepared with
-    /// the old value is prepared again before it runs.
-    fn set_compiled_flag(&self, setting: CompiledSetting, value: bool) {
-        if self.store_setting(setting, value) {
-            self.bump_prepare_context_generation();
-        }
-    }
-
-    /// Set a flag while the PRAGMA that changes it is prepared, and add the
-    /// `Expire` instruction to the program of the PRAGMA. As in SQLite,
-    /// statements prepared from now on see the new value, but a statement
-    /// that is already prepared keeps its program until the PRAGMA runs
-    /// `Expire`. Thus a PRAGMA that is prepared and not run does not change
-    /// the statements that were prepared before it.
-    pub(crate) fn set_pragma_flag(
-        &self,
-        program: &mut ProgramBuilder,
-        setting: CompiledSetting,
-        value: bool,
-    ) {
-        self.store_setting(setting, value);
-        program.emit_insn(Insn::Expire);
-    }
-
-    /// Store a compiled flag and do the side effects of its new value.
-    /// Returns whether the value changed.
-    fn store_setting(&self, setting: CompiledSetting, value: bool) -> bool {
-        let changed = self.compiled_flag(setting).0.swap(value, Ordering::AcqRel) != value;
-        if setting == CompiledSetting::DeferForeignKeys && !value {
-            // Like SQLite, turning the pragma off also drops every counted
-            // foreign key violation.
-            self.clear_deferred_fk_violations();
-        }
-        changed
-    }
-
-    fn compiled_flag(&self, setting: CompiledSetting) -> &CompiledFlag {
-        match setting {
-            CompiledSetting::ForeignKeys => &self.fk_pragma,
-            CompiledSetting::DeferForeignKeys => &self.defer_fk_pragma,
-            CompiledSetting::IgnoreCheckConstraints => &self.check_constraints_pragma,
-            CompiledSetting::AutomaticIndex => &self.automatic_index_pragma,
-            CompiledSetting::QueryOnly => &self.query_only,
-            CompiledSetting::TxReadOnly => &self.tx_read_only,
-            CompiledSetting::RequireWhere => &self.dml_require_where,
-            CompiledSetting::CountChanges => &self.count_changes,
-            CompiledSetting::DqsDml => &self.dqs_dml,
-            CompiledSetting::FullColumnNames => &self.full_column_names,
-            CompiledSetting::ShortColumnNames => &self.short_column_names,
-            CompiledSetting::TriggersEnabled => &self.triggers_enabled,
-            CompiledSetting::WritesStoredValues => &self.writes_stored_values,
-        }
+        self.short_column_names.store(value, Ordering::SeqCst);
+        self.bump_prepare_context_generation();
     }
 
     pub fn get_sync_mode(&self) -> SyncMode {
@@ -4106,15 +4058,11 @@ impl Connection {
         Ok(())
     }
 
-    pub(crate) fn get_temp_store(&self) -> crate::TempStore {
+    pub fn get_temp_store(&self) -> crate::TempStore {
         self.temp_store.get()
     }
 
-    #[turso_macros::spec(
-        captures: [self.temp_store.get() as old_value, self.prepare_context_generation() as old_generation],
-        ensures: |_| old_value == value || self.prepare_context_generation() > old_generation,
-    )]
-    pub(crate) fn set_temp_store(&self, value: crate::TempStore) {
+    pub fn set_temp_store(&self, value: crate::TempStore) {
         if self.temp_store.get() == value {
             return;
         }
@@ -4123,98 +4071,34 @@ impl Connection {
         self.bump_prepare_context_generation();
     }
 
-    /// The sequence that `name` refers to and its database. `aux.my_seq`
-    /// names the sequence of the namespace `aux`. A name without a
-    /// namespace is looked up like the resolver does when a statement is
-    /// compiled: in temp when there is a temp database, then through the
-    /// search order.
-    pub(crate) fn find_sequence(
-        &self,
-        name: &str,
-    ) -> Result<(NamespaceRef, Arc<crate::schema::Sequence>)> {
-        let not_found = |seq_name: &str| LimboError::UndefinedSequence {
-            name: seq_name.to_string(),
+    /// Find a sequence by name, supporting optional schema qualification.
+    ///
+    /// - `"my_seq"` → searches main database only
+    /// - `"aux.my_seq"` → searches the attached database named `aux`
+    pub fn find_sequence(&self, name: &str) -> Result<Arc<crate::schema::Sequence>> {
+        let (db_id, seq_name) = if let Some((schema, seq)) = name.split_once('.') {
+            let db_id = self.get_database_id_by_name(schema)?;
+            (db_id, crate::util::normalize_ident(seq))
+        } else {
+            (MAIN_DB_ID, crate::util::normalize_ident(name))
         };
-        let get = |namespace: NamespaceRef, seq_name: &str| {
-            self.with_schema(namespace.database_id, |schema| {
-                schema.get_sequence(namespace.id, seq_name).map(Arc::clone)
-            })
-            .map(|sequence| (namespace, sequence))
-        };
-        let names = self
-            .ident_rules()
-            .names_in_text(name)
-            .ok_or_else(|| not_found(name))?;
-        if let [namespace, seq] = names.as_slice() {
-            let namespace = self
-                .current_qualifiers()
-                .get(&crate::util::normalize_ident(self.ident_rules(), namespace))
-                .ok_or_else(|| not_found(name))?;
-            return get(namespace.target, seq)
-                .ok_or_else(|| not_found(&crate::util::normalize_ident(self.ident_rules(), seq)));
-        }
-        let [bare_name] = names.as_slice() else {
-            return Err(not_found(name));
-        };
-        let mut namespaces = Vec::new();
-        if self.temp.database.read().is_some() {
-            namespaces.push(NamespaceRef::root_of(TEMP_DB_ID));
-        }
-        namespaces.extend(
-            self.search_order()
-                .into_iter()
-                .map(|namespace| namespace.target),
-        );
-        namespaces
-            .into_iter()
-            .find_map(|namespace| get(namespace, bare_name))
-            .ok_or_else(|| not_found(&crate::util::normalize_ident(self.ident_rules(), bare_name)))
-    }
 
-    /// Fails with `permission denied for schema` when `name`, the text of a
-    /// sequence name that a statement computed when it ran, gives a
-    /// namespace that the current role has no USAGE on. PostgreSQL reads
-    /// such a text as a regclass when the statement runs, and that lookup
-    /// needs USAGE before it looks for the sequence.
-    pub(crate) fn check_usage_of_sequence_name(&self, name: &str) -> Result<()> {
-        let rules = self.ident_rules();
-        let names = rules.names_in_text(name);
-        let Some([qualifier, _]) = names.as_deref() else {
-            return Ok(());
-        };
-        let qualifier = crate::util::normalize_ident(rules, qualifier);
-        let Some(namespace) = self.current_qualifiers().get(&qualifier) else {
-            return Ok(());
-        };
-        let role = self.current_role();
-        let dialect = self.db.dialect();
-        let may_use = self.with_schema(MAIN_DB_ID, |schema| {
-            dialect.role_is_superuser(schema, role)
-                || role_may_use_namespace(&*dialect, schema, namespace.target, role)
-        });
-        if may_use {
-            return Ok(());
-        }
-        Err(namespace_usage_denied(&qualifier))
+        self.with_schema(db_id, |schema| {
+            schema.get_sequence(&seq_name).map(Arc::clone)
+        })
+        .ok_or_else(|| LimboError::ParseError(format!("sequence \"{name}\" does not exist")))
     }
 
     /// Record that this connection has seen a value from the named sequence (for currval).
-    pub(crate) fn set_sequence_currval(&self, database_id: usize, name: &str, value: i64) {
-        let normalized = crate::util::normalize_ident(self.ident_rules(), name);
-        self.sequence_currvals
-            .write()
-            .get_or_insert_with(Box::default)
-            .insert((database_id, normalized), value);
+    pub fn set_sequence_currval(&self, name: &str, value: i64) {
+        let normalized = crate::util::normalize_ident(name);
+        self.sequence_currvals.write().insert(normalized, value);
     }
 
     /// Get the last value returned by nextval/setval for the named sequence on this connection.
-    pub(crate) fn get_sequence_currval(&self, database_id: usize, name: &str) -> Option<i64> {
-        let normalized = crate::util::normalize_ident(self.ident_rules(), name);
-        self.sequence_currvals
-            .read()
-            .as_deref()?
-            .get(&(database_id, normalized))
-            .copied()
+    pub fn get_sequence_currval(&self, name: &str) -> Option<i64> {
+        let normalized = crate::util::normalize_ident(name);
+        self.sequence_currvals.read().get(&normalized).copied()
     }
 
     /// Drop this connection's currval entry for a sequence. Called on DROP
@@ -4223,27 +4107,9 @@ impl Connection {
     /// the stale per-session currval from the prior sequence — `currval()`
     /// on the fresh sequence must error with "not yet defined in this
     /// session" until a nextval/setval establishes it.
-    pub(crate) fn clear_sequence_currval(&self, database_id: usize, name: &str) {
-        let normalized = crate::util::normalize_ident(self.ident_rules(), name);
-        if let Some(currvals) = self.sequence_currvals.write().as_deref_mut() {
-            currvals.remove(&(database_id, normalized));
-        }
-    }
-
-    /// Drop this connection's currval entries for every sequence.
-    pub fn clear_sequence_currvals(&self) {
-        if let Some(currvals) = self.sequence_currvals.write().as_deref_mut() {
-            currvals.clear();
-        }
-    }
-
-    /// Drop this connection's currval entries of every sequence of a
-    /// database. Called on DETACH, since the next ATTACH can get the same
-    /// database id.
-    pub(crate) fn clear_sequence_currvals_of_database(&self, database_id: usize) {
-        if let Some(currvals) = self.sequence_currvals.write().as_deref_mut() {
-            currvals.retain(|(db, _), _| *db != database_id);
-        }
+    pub fn clear_sequence_currval(&self, name: &str) {
+        let normalized = crate::util::normalize_ident(name);
+        self.sequence_currvals.write().remove(&normalized);
     }
 
     /// Total times this connection's autonomous sequence inner-tx ran into
@@ -4317,13 +4183,9 @@ impl Connection {
                         pending[*idx].clone()
                     };
                     let (backing_table_name, seq_name) = entry;
-                    let normalized = crate::util::normalize_ident(self.ident_rules(), &seq_name);
-                    let (namespace, sequence_name) = crate::namespace::demangle_name(
-                        self.dialect().supports_namespaces(),
-                        &normalized,
-                    );
+                    let normalized = crate::util::normalize_ident(&seq_name);
                     let already_present =
-                        self.with_schema(MAIN_DB_ID, |s| s.has_sequence(namespace, sequence_name));
+                        self.with_schema(MAIN_DB_ID, |s| s.get_sequence(&normalized).is_some());
                     if already_present {
                         *idx += 1;
                         *stmt = None;
@@ -4341,7 +4203,7 @@ impl Connection {
                             meta,
                         ));
                         *seq = Some(Self::sequence_from_descriptor_meta(
-                            sequence_name,
+                            &seq_name,
                             &backing_table_name,
                             *meta,
                         )?);
@@ -4361,11 +4223,13 @@ impl Connection {
                         *watermark_row,
                     )?;
                     if let Some(mv_store) = self.db.get_mv_store().as_ref() {
-                        mv_store.set_sequence_watermark(self.ident_rules(), &normalized, watermark);
+                        mv_store.set_sequence_watermark(&normalized, watermark);
                     }
                     let sequence = seq.take().expect("sequence set above");
                     self.with_database_schema_mut(MAIN_DB_ID, |schema| {
-                        schema.insert_sequence_under_mangled_name(&normalized, Arc::new(sequence));
+                        schema
+                            .sequences
+                            .insert(normalized.clone(), Arc::new(sequence));
                     })?;
                     *idx += 1;
                     *stmt = None;
@@ -4394,14 +4258,13 @@ impl Connection {
     ) -> crate::types::IOResultOr<()> {
         use crate::types::IOResult;
         if stmt.is_none() {
-            let sql = Self::sequence_descriptor_query(backing_table_name);
+            let escaped = backing_table_name.replace('"', "\"\"");
+            let sql = format!("SELECT start, inc, min, max, cycle FROM \"{escaped}\" LIMIT 1");
             let prepared = self.prepare_internal(sql).map_err(|err| {
-                Self::sequence_backing_table_corrupt(
-                    backing_table_name,
-                    seq_name,
-                    "cannot prepare descriptor SELECT",
-                    &err,
-                )
+                LimboError::Corrupt(format!(
+                    "internal sequence backing table \"{backing_table_name}\" for sequence \
+                     \"{seq_name}\": cannot prepare descriptor SELECT: {err}"
+                ))
             })?;
             *stmt = Some(Box::new(prepared));
             // Fresh statement → clear any descriptor captured for a prior backing
@@ -4411,17 +4274,21 @@ impl Connection {
         }
         let s = stmt.as_mut().expect("stmt set above");
         match s.run_with_row_callback_nonblock(|row| {
-            *meta = Some(Self::sequence_descriptor_from_row(row)?);
+            *meta = Some((
+                row.get::<i64>(0)?,
+                row.get::<i64>(1)?,
+                row.get::<i64>(2)?,
+                row.get::<i64>(3)?,
+                row.get::<i64>(4)? != 0,
+            ));
             Ok(())
         }) {
             Ok(IOResult::IO(io)) => Ok(IOResult::IO(io)),
             Ok(IOResult::Done(())) => Ok(IOResult::Done(())),
-            Err(err) => Err(Self::sequence_backing_table_corrupt(
-                backing_table_name,
-                seq_name,
-                "descriptor row read failed",
-                &err,
-            )
+            Err(err) => Err(LimboError::Corrupt(format!(
+                "internal sequence backing table \"{backing_table_name}\" for sequence \
+                 \"{seq_name}\": descriptor row read failed: {err}"
+            ))
             .into()),
         }
     }
@@ -4429,7 +4296,7 @@ impl Connection {
     /// Build a `Sequence` from a descriptor row captured by
     /// [`Self::read_seq_descriptor_row_nonblock`]. An absent/invalid descriptor
     /// is on-disk corruption (see that method's doc).
-    pub(crate) fn sequence_from_descriptor_meta(
+    fn sequence_from_descriptor_meta(
         seq_name: &str,
         backing_table_name: &str,
         meta: Option<(i64, i64, i64, i64, bool)>,
@@ -4469,36 +4336,40 @@ impl Connection {
     ) -> crate::types::IOResultOr<()> {
         use crate::types::IOResult;
         if stmt.is_none() {
-            let sql = Self::sequence_watermark_query(backing_table_name, seq);
+            let escaped = backing_table_name.replace('"', "\"\"");
+            let direction = if seq.increment_by >= 0 { "DESC" } else { "ASC" };
+            let sql = format!(
+                "SELECT value, is_called FROM \"{escaped}\" ORDER BY value {direction} LIMIT 1"
+            );
             let prepared = self.prepare_internal(sql).map_err(|err| {
-                Self::sequence_backing_table_corrupt(
-                    backing_table_name,
-                    &seq.name,
-                    "cannot prepare watermark SELECT",
-                    &err,
-                )
+                LimboError::Corrupt(format!(
+                    "internal sequence backing table \"{backing_table_name}\" for sequence \
+                     \"{}\": cannot prepare watermark SELECT: {err}",
+                    seq.name
+                ))
             })?;
             *stmt = Some(Box::new(prepared));
             *row = None;
         }
         let s = stmt.as_mut().expect("stmt set above");
         match s.run_with_row_callback_nonblock(|r| {
-            *row = Some(Self::sequence_watermark_row(r)?);
+            let value = r.get::<i64>(0)?;
+            let is_called = r.get::<i64>(1)? != 0;
+            *row = Some((value, is_called));
             Ok(())
         }) {
             Ok(IOResult::IO(io)) => Ok(IOResult::IO(io)),
             Ok(IOResult::Done(())) => Ok(IOResult::Done(())),
-            Err(err) => Err(Self::sequence_backing_table_corrupt(
-                backing_table_name,
-                &seq.name,
-                "watermark row read failed",
-                &err,
-            )
+            Err(err) => Err(LimboError::Corrupt(format!(
+                "internal sequence backing table \"{backing_table_name}\" for sequence \
+                 \"{}\": watermark row read failed: {err}",
+                seq.name
+            ))
             .into()),
         }
     }
 
-    pub(crate) fn sequence_watermark_from_row(
+    fn sequence_watermark_from_row(
         backing_table_name: &str,
         seq: &crate::schema::Sequence,
         row: Option<(i64, bool)>,
@@ -4515,59 +4386,6 @@ impl Connection {
         ))
     }
 
-    /// The statement that reads the row `(start, inc, min, max, cycle)` of a
-    /// sequence backing table.
-    pub(crate) fn sequence_descriptor_query(backing_table_name: &str) -> String {
-        let escaped = backing_table_name.replace('"', "\"\"");
-        format!("SELECT start, inc, min, max, cycle FROM \"{escaped}\" LIMIT 1")
-    }
-
-    /// The row of [`Self::sequence_descriptor_query`].
-    pub(crate) fn sequence_descriptor_from_row(row: &Row) -> Result<(i64, i64, i64, i64, bool)> {
-        Ok((
-            row.get::<i64>(0)?,
-            row.get::<i64>(1)?,
-            row.get::<i64>(2)?,
-            row.get::<i64>(3)?,
-            row.get::<i64>(4)? != 0,
-        ))
-    }
-
-    /// The statement that reads the row `(value, is_called)` that the
-    /// watermark of `seq` is derived from.
-    pub(crate) fn sequence_watermark_query(
-        backing_table_name: &str,
-        seq: &crate::schema::Sequence,
-    ) -> String {
-        let escaped = backing_table_name.replace('"', "\"\"");
-        let direction = if seq.increment_by >= 0 { "DESC" } else { "ASC" };
-        format!("SELECT value, is_called FROM \"{escaped}\" ORDER BY value {direction} LIMIT 1")
-    }
-
-    /// The row of [`Self::sequence_watermark_query`].
-    pub(crate) fn sequence_watermark_row(row: &Row) -> Result<(i64, bool)> {
-        Ok((row.get::<i64>(0)?, row.get::<i64>(1)? != 0))
-    }
-
-    /// The error for a statement on a sequence backing table that failed
-    /// with `err`. The backing table is the engine's own, so the failure
-    /// means the file is corrupt, except when no memory was available: then
-    /// the error stays `OutOfMemory`, and the statement can run again later.
-    pub(crate) fn sequence_backing_table_corrupt(
-        backing_table_name: &str,
-        seq_name: &str,
-        problem: &str,
-        err: &LimboError,
-    ) -> LimboError {
-        if matches!(err, LimboError::OutOfMemory) {
-            return LimboError::OutOfMemory;
-        }
-        LimboError::Corrupt(format!(
-            "internal sequence backing table \"{backing_table_name}\" for sequence \
-             \"{seq_name}\": {problem}: {err}"
-        ))
-    }
-
     /// Sync AUTOINCREMENT backing-table watermarks from `sqlite_sequence`.
     ///
     /// Covers the WAL→MVCC mode-switch compatibility path: a WAL-mode
@@ -4580,9 +4398,8 @@ impl Connection {
     ///
     /// For each `name` in `sqlite_sequence`, locate the backing table
     /// `__turso_internal_seq___turso_internal_autoincrement_<name>` and,
-    /// unless its next value is already past the sqlite_sequence value,
-    /// INSERT OR REPLACE a watermark row to advance it, then commit the
-    /// MVCC transaction the sync ran in. This is the same
+    /// if its current MAX(value) is below the sqlite_sequence value,
+    /// INSERT a new watermark row to advance it. This is the same
     /// pattern the translator emits for `emit_disk_advance_past`,
     /// expressed as statement-level SQL so it can run at bootstrap.
     ///
@@ -4598,11 +4415,6 @@ impl Connection {
     /// leaves MVCC AUTOINCREMENT able to re-emit a rowid already in use after a
     /// WAL→MVCC mode switch, so errors propagate to fail the open rather than
     /// continue into a state where the next INSERT NULL collides on disk.
-    /// A row whose `name` is not text names no table and is logged and skipped
-    /// (WAL mode can never look it up); the table that row once described is
-    /// left without an imported watermark. Unlike WAL mode, which falls back
-    /// to the table's largest rowid when a sequence row is absent, this sync
-    /// has no such floor — closing that gap is a separate fix.
     pub(crate) fn sync_autoincrement_backing_tables_from_sqlite_sequence_nonblock(
         self: &Arc<Connection>,
         state: &mut SyncAutoincrementState,
@@ -4610,14 +4422,12 @@ impl Connection {
         use crate::schema::{autoincrement_sequence_name, SQLITE_SEQUENCE_TABLE_NAME};
         use crate::translate::sequence::sequence_backing_table_name;
         use crate::types::IOResult;
-        use crate::vdbe::execute::extract_int_value;
 
         loop {
             match state {
                 SyncAutoincrementState::Start => {
                     let has_seq_table = self.with_schema(MAIN_DB_ID, |s| {
-                        s.get_btree_table(NamespaceId::ROOT, SQLITE_SEQUENCE_TABLE_NAME)
-                            .is_some()
+                        s.get_btree_table(SQLITE_SEQUENCE_TABLE_NAME).is_some()
                     });
                     if !has_seq_table {
                         return Ok(IOResult::Done(()));
@@ -4632,19 +4442,9 @@ impl Connection {
                 }
                 SyncAutoincrementState::ReadSeqRows { stmt, rows } => {
                     crate::return_if_io!(stmt.run_with_row_callback_nonblock(|row| {
-                        // A row only matters for the table it names, so a
-                        // name that is not text names no table and the row is
-                        // skipped — WAL mode can never look it up either.
-                        // The seq value is coerced to an integer with the same
-                        // conversion the INSERT path uses.
-                        let Ok(name) = row.get::<&str>(0) else {
-                            tracing::warn!(
-                                "skipping sqlite_sequence row with non-text name during autoincrement sync"
-                            );
-                            return Ok(());
-                        };
-                        let seq = extract_int_value(row.get_value(1));
-                        rows.push((name.to_string(), seq));
+                        let name = row.get::<&str>(0)?.to_string();
+                        let seq = row.get::<i64>(1)?;
+                        rows.push((name, seq));
                         Ok(())
                     }));
                     let rows = std::mem::take(rows);
@@ -4656,109 +4456,68 @@ impl Connection {
                 }
                 SyncAutoincrementState::Process { rows, idx, sub } => {
                     if *idx >= rows.len() {
-                        // The statements above are internal helpers. Helpers never
-                        // commit: they expect a parent statement to do it. At
-                        // bootstrap there is no parent statement, so commit here.
-                        // Without this, the watermark writes are thrown away and
-                        // the next insert reuses id 1, replacing an existing row.
-                        let mv_store = self
-                            .db
-                            .get_mv_store()
-                            .clone()
-                            .expect("the watermark sync runs only in MVCC mode");
-                        let tx_id = self
-                            .get_mv_tx_id()
-                            .expect("the watermark sync statements run in an MVCC transaction");
-                        let state_machine = mv_store.commit_tx(tx_id, self, MAIN_DB_ID)?;
-                        *state = SyncAutoincrementState::Commit {
-                            mv_store,
-                            state_machine,
-                        };
-                        continue;
+                        return Ok(IOResult::Done(()));
                     }
                     match sub {
                         SyncRowStep::Start => {
-                            // The row has the table name as CREATE TABLE
-                            // wrote it, or the normalized name when an older
-                            // Turso version wrote the row. The sequence has
-                            // the normalized name. A row with another
-                            // spelling names no table, as in SQLite.
-                            let row_name = &rows[*idx].0;
-                            let normalized_name =
-                                crate::util::normalize_ident(self.ident_rules(), row_name);
-                            let names_table = *row_name == normalized_name
-                                || self.with_schema(MAIN_DB_ID, |s| {
-                                    s.written_table_row_name(&normalized_name).as_ref()
-                                        == Some(row_name)
-                                });
-                            if !names_table {
-                                *idx += 1;
-                                continue;
-                            }
-                            let sequence_name = autoincrement_sequence_name(&normalized_name);
-                            let backing_table_name = sequence_backing_table_name(&sequence_name);
+                            let backing_table_name = sequence_backing_table_name(
+                                &autoincrement_sequence_name(&rows[*idx].0),
+                            );
                             let has_backing = self.with_schema(MAIN_DB_ID, |s| {
-                                s.get_btree_table(NamespaceId::ROOT, &backing_table_name)
-                                    .is_some()
+                                s.get_btree_table(&backing_table_name).is_some()
                             });
                             if !has_backing {
                                 *idx += 1;
                                 continue;
                             }
-                            let seq = self
-                                .with_schema(MAIN_DB_ID, |s| s.get_sequence(NamespaceId::ROOT, &sequence_name).cloned())
-                                .ok_or_else(|| {
-                                    LimboError::InternalError(format!(
-                                        "sequence \"{sequence_name}\" is not loaded although its backing table exists"
-                                    ))
-                                })?;
-                            *sub = SyncRowStep::ReadSequenceRow {
+                            // Read current backing watermark; only upsert if we'd
+                            // actually advance it (avoids needless writes on boot).
+                            let escaped = backing_table_name.replace('"', "\"\"");
+                            let stmt = self.prepare_internal(format!(
+                                "SELECT MAX(value) FROM \"{escaped}\""
+                            ))?;
+                            *sub = SyncRowStep::ReadMax {
                                 backing_table_name,
-                                seq,
-                                stmt: None,
-                                sequence_row: None,
+                                stmt: Box::new(stmt),
+                                current_max: None,
                             };
                         }
-                        SyncRowStep::ReadSequenceRow {
+                        SyncRowStep::ReadMax {
                             backing_table_name,
-                            seq,
                             stmt,
-                            sequence_row,
+                            current_max,
                         } => {
-                            crate::return_if_io!(self.read_sequence_watermark_row_nonblock(
-                                backing_table_name,
-                                seq,
-                                stmt,
-                                sequence_row,
-                            ));
-                            // sqlite_sequence holds the largest id the table ever used.
-                            let last_used_id = rows[*idx].1;
-                            // A sequence row (value, is_called) hands out `value` next
-                            // when is_called is false, and `value + 1` when it is true.
-                            // The sequence is up to date when its next id is above
-                            // last_used_id. Skipping it then matters: every open runs
-                            // this sync, and a write on each open would grow the MVCC
-                            // log and fail on a read-only open.
-                            // A new table's row is (1, false), whose next id is 1. With
-                            // last_used_id = 1, that row must still be advanced.
-                            let next_id_is_above_last_used =
-                                sequence_row.is_some_and(|(value, is_called)| {
-                                    value > last_used_id || (value == last_used_id && is_called)
-                                });
-                            if next_id_is_above_last_used {
+                            crate::return_if_io!(stmt.run_with_row_callback_nonblock(|row| {
+                                if let crate::Value::Numeric(crate::Numeric::Integer(v)) =
+                                    row.get_value(0)
+                                {
+                                    *current_max = Some(*v);
+                                }
+                                Ok(())
+                            }));
+                            let watermark = rows[*idx].1;
+                            // Skip only when the backing table is already strictly
+                            // ahead; an equal value is NOT enough because the
+                            // initial row written by CREATE TABLE bytecode is
+                            // (value=1, is_called=false), which would cause the
+                            // next nextval to re-emit value=1 and collide with the
+                            // rowid already inserted in WAL mode. We always upsert
+                            // with is_called=1 so the next nextval computes
+                            // watermark+1 like sqlite_sequence semantics demand.
+                            if matches!(*current_max, Some(c) if c > watermark) {
                                 *idx += 1;
                                 *sub = SyncRowStep::Start;
                                 continue;
                             }
-                            // Write (last_used_id, is_called = 1), so the next id is
-                            // last_used_id + 1. The other columns are the standard
-                            // AUTOINCREMENT ones (start=1, inc=1, min=1,
-                            // max=i64::MAX, cycle=0) that CREATE TABLE writes.
+                            // Standard AUTOINCREMENT descriptor columns (start=1,
+                            // inc=1, min=1, max=i64::MAX, cycle=0) — mirror what
+                            // the translator emits when CREATE TABLE bytecode
+                            // creates the backing table for an AUTOINCREMENT column.
                             let escaped = backing_table_name.replace('"', "\"\"");
                             let insert_sql = format!(
                                 "INSERT OR REPLACE INTO \"{escaped}\"\
                                  (value, is_called, start, inc, min, max, cycle) \
-                                 VALUES ({last_used_id}, 1, 1, 1, 1, {}, 0)",
+                                 VALUES ({watermark}, 1, 1, 1, 1, {}, 0)",
                                 i64::MAX
                             );
                             let stmt = self.prepare_internal(insert_sql)?;
@@ -4769,11 +4528,9 @@ impl Connection {
                         SyncRowStep::Upsert { stmt } => {
                             crate::return_if_io!(stmt.run_with_row_callback_nonblock(|_| Ok(())));
                             if let Some(mv_store) = self.db.get_mv_store().as_ref() {
-                                let last_used_id = rows[*idx].1;
-                                let first_unsafe =
-                                    last_used_id.checked_add(1).unwrap_or(last_used_id);
+                                let watermark = rows[*idx].1;
+                                let first_unsafe = watermark.checked_add(1).unwrap_or(watermark);
                                 mv_store.set_sequence_watermark(
-                                    self.ident_rules(),
                                     &autoincrement_sequence_name(&rows[*idx].0),
                                     first_unsafe,
                                 );
@@ -4782,15 +4539,6 @@ impl Connection {
                             *sub = SyncRowStep::Start;
                         }
                     }
-                }
-                SyncAutoincrementState::Commit {
-                    mv_store,
-                    state_machine,
-                } => {
-                    crate::return_if_io!(state_machine.step(mv_store));
-                    assert!(state_machine.is_finalized());
-                    self.end_committed_main_mvcc_tx(&self.pager.load());
-                    return Ok(IOResult::Done(()));
                 }
             }
         }
@@ -4819,12 +4567,12 @@ impl Connection {
         res.map_err(|e| io_error(e, "tempdir"))
     }
 
-    pub(crate) fn get_data_sync_retry(&self) -> bool {
+    pub fn get_data_sync_retry(&self) -> bool {
         self.data_sync_retry
             .load(crate::sync::atomic::Ordering::SeqCst)
     }
 
-    pub(crate) fn set_data_sync_retry(&self, value: bool) {
+    pub fn set_data_sync_retry(&self, value: bool) {
         self.data_sync_retry
             .store(value, crate::sync::atomic::Ordering::SeqCst);
         self.bump_prepare_context_generation();
@@ -4841,21 +4589,8 @@ impl Connection {
     }
 
     /// Creates a HashSet of modules that have been loaded
-    pub(crate) fn get_syms_vtab_mods(&self) -> HashSet<String> {
+    pub fn get_syms_vtab_mods(&self) -> HashSet<String> {
         self.syms.read().vtab_modules.keys().cloned().collect()
-    }
-
-    /// Names of the collations registered on this connection, sorted.
-    pub(crate) fn get_syms_collation_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .syms
-            .read()
-            .collations
-            .values()
-            .map(|c| c.name.clone())
-            .collect();
-        names.sort();
-        names
     }
 
     /// Returns external (extension) functions: (name, is_aggregate, argc, deterministic)
@@ -4864,16 +4599,18 @@ impl Connection {
             .read()
             .functions
             .values()
-            .flat_map(|f| {
+            .map(|f| {
                 let is_agg = f.func.is_aggregate();
-                f.func.arg_counts().into_iter().map(move |argc| {
-                    (
-                        f.name.clone(),
-                        is_agg,
-                        argc,
-                        function::Deterministic::is_deterministic(f.as_ref()),
-                    )
-                })
+                let argc = match &f.func {
+                    function::ExtFunc::Aggregate { argc, .. } => *argc,
+                    function::ExtFunc::Scalar { argc, .. } => *argc,
+                };
+                (
+                    f.name.clone(),
+                    is_agg,
+                    argc,
+                    function::Deterministic::is_deterministic(f.as_ref()),
+                )
             })
             .collect()
     }
@@ -4885,60 +4622,118 @@ impl Connection {
         callback: crate::ContextCollationFunction,
         context_destructor: Option<crate::ContextDestructor>,
     ) {
-        let normalized_name = crate::util::fold_ascii_case(&name).into_owned();
-        Arc::make_mut(&mut self.syms.write().collations).insert(
-            normalized_name.clone(),
-            function::ExternalCollation::new(
+        let collation = CollationSeq::custom(&name);
+        let normalized_name = crate::util::normalize_ident(&name);
+        self.syms.write().collations.insert(
+            collation.id(),
+            Arc::new(function::ExternalCollation::new(
                 normalized_name,
                 context,
                 callback,
                 context_destructor,
-            ),
+            )),
         );
         self.bump_prepare_context_generation();
     }
 
     pub fn unregister_external_collation(&self, name: &str) {
-        if Arc::make_mut(&mut self.syms.write().collations)
-            .remove(crate::util::fold_ascii_case(name).as_ref())
-            .is_some()
-        {
-            self.bump_prepare_context_generation();
+        if let Some(collation) = CollationSeq::known_custom(name) {
+            if self
+                .syms
+                .write()
+                .collations
+                .remove(&collation.id())
+                .is_some()
+            {
+                self.bump_prepare_context_generation();
+            }
         }
     }
 
-    /// The custom collations registered on this connection. A program keeps
-    /// them so that their callbacks live as long as it does.
-    pub(crate) fn custom_collations(&self) -> Vec<Arc<function::ExternalCollation>> {
-        self.syms.read().collations.values().cloned().collect()
+    pub(crate) fn get_external_collation(
+        &self,
+        collation: CollationSeq,
+    ) -> Result<Arc<function::ExternalCollation>> {
+        self.syms
+            .read()
+            .collations
+            .get(&collation.id())
+            .cloned()
+            .ok_or_else(|| {
+                LimboError::ParseError(format!("no such collation sequence: {}", collation.name()))
+            })
+    }
+
+    pub(crate) fn custom_collation_compare(
+        external: &function::ExternalCollation,
+        left: &str,
+        right: &str,
+    ) -> CmpOrdering {
+        let result = unsafe {
+            (external.callback)(
+                external.context,
+                left.as_ptr(),
+                left.len(),
+                right.as_ptr(),
+                right.len(),
+            )
+        };
+        result.cmp(&0)
+    }
+
+    pub(crate) fn external_collation_comparator(
+        external: Arc<function::ExternalCollation>,
+    ) -> crate::vdbe::sorter::SortComparator {
+        Arc::new(move |left, right| {
+            Ok(match (left, right) {
+                (crate::ValueRef::Text(left), crate::ValueRef::Text(right)) => {
+                    Self::custom_collation_compare(&external, left.as_str(), right.as_str())
+                }
+                _ => left.partial_cmp(right).unwrap_or(CmpOrdering::Equal),
+            })
+        })
+    }
+
+    pub(crate) fn make_collation_comparator(
+        &self,
+        collation: CollationSeq,
+    ) -> Result<crate::vdbe::sorter::SortComparator> {
+        let external = self.get_external_collation(collation)?;
+        Ok(Self::external_collation_comparator(external))
+    }
+
+    pub(crate) fn compare_external_collation(
+        &self,
+        collation: CollationSeq,
+        left: &str,
+        right: &str,
+    ) -> Result<CmpOrdering> {
+        let external = self.get_external_collation(collation)?;
+        Ok(Self::custom_collation_compare(&external, left, right))
     }
 
     pub(crate) fn database_ptr(&self) -> usize {
         Arc::as_ptr(&self.db) as usize
     }
 
-    pub fn set_encryption_key(&self, _key: EncryptionKey) -> Result<()> {
-        Err(LimboError::InvalidArgument(
-            "encryption must be configured when opening the database".into(),
-        ))
+    pub fn set_encryption_key(&self, key: EncryptionKey) -> Result<()> {
+        tracing::trace!("setting encryption key for connection");
+        self.ensure_can_change_encryption_settings()?;
+        *self.encryption_key.write() = Some(key);
+        self.bump_prepare_context_generation();
+        self.set_encryption_context()
     }
 
-    pub fn set_encryption_cipher(&self, _cipher_mode: CipherMode) -> Result<()> {
-        Err(LimboError::InvalidArgument(
-            "encryption must be configured when opening the database".into(),
-        ))
+    pub fn set_encryption_cipher(&self, cipher_mode: CipherMode) -> Result<()> {
+        tracing::trace!("setting encryption cipher for connection");
+        self.ensure_can_change_encryption_settings()?;
+        self.encryption_cipher_mode.set(cipher_mode);
+        self.bump_prepare_context_generation();
+        self.set_encryption_context()
     }
 
     pub fn set_reserved_bytes(&self, reserved_bytes: u8) -> Result<()> {
         let pager = self.pager.load();
-        if pager.encryption_cipher() != CipherMode::None {
-            if reserved_bytes as usize == pager.encryption_cipher().metadata_size() {
-                return Ok(());
-            }
-            return Err(LimboError::InvalidArgument(
-                "encrypted database reserved bytes are fixed when opening the database".into(),
-            ));
-        }
         if let Some(codec) = pager.page_codec_external() {
             let required_reserved_bytes = codec.required_reserved_bytes();
             if reserved_bytes != required_reserved_bytes {
@@ -4948,9 +4743,6 @@ impl Connection {
             }
         }
         pager.set_reserved_space_bytes(reserved_bytes);
-        if reserved_bytes != CHECKSUM_REQUIRED_RESERVED_BYTES {
-            pager.reset_checksum_context();
-        }
         Ok(())
     }
 
@@ -4962,10 +4754,47 @@ impl Connection {
     }
 
     pub fn get_encryption_cipher_mode(&self) -> Option<CipherMode> {
-        match self.pager.load().encryption_cipher() {
+        match self.encryption_cipher_mode.get() {
             CipherMode::None => None,
             mode => Some(mode),
         }
+    }
+
+    fn ensure_can_change_encryption_settings(&self) -> Result<()> {
+        let pager = self.pager.load();
+        if pager.is_encryption_ctx_set() {
+            return Err(LimboError::InvalidArgument(
+                "cannot reset encryption attributes if already set in the session".to_string(),
+            ));
+        }
+        if pager.has_external_page_codec() {
+            return Err(LimboError::InvalidArgument(
+                "cannot configure built-in encryption while an external page codec is installed"
+                    .to_string(),
+            ));
+        }
+        if self.db.get_mv_store().is_some() {
+            return Err(LimboError::InvalidArgument(
+                "cannot enable encryption after MVCC is active; configure encryption before PRAGMA journal_mode='mvcc'"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    // if both key and cipher are set, set encryption context on pager
+    fn set_encryption_context(&self) -> Result<()> {
+        let key_guard = self.encryption_key.read();
+        let Some(key) = key_guard.as_ref() else {
+            return Ok(());
+        };
+        let cipher_mode = self.get_encryption_cipher_mode();
+        let Some(cipher_mode) = cipher_mode else {
+            return Ok(());
+        };
+        tracing::trace!("setting encryption ctx for connection");
+        let pager = self.pager.load();
+        pager.set_encryption_context(cipher_mode, key)
     }
 
     /// Sets a custom busy handler callback.
@@ -4988,7 +4817,7 @@ impl Connection {
     }
 
     /// Get the busy timeout duration.
-    pub(crate) fn get_busy_timeout(&self) -> Duration {
+    pub fn get_busy_timeout(&self) -> Duration {
         match &*self.busy_handler.read() {
             BusyHandler::Timeout(d) => *d,
             _ => Duration::ZERO,
@@ -5008,7 +4837,7 @@ impl Connection {
     }
 
     /// Get a reference to the busy handler.
-    pub(crate) fn get_busy_handler(&self) -> crate::sync::RwLockReadGuard<'_, BusyHandler> {
+    pub fn get_busy_handler(&self) -> crate::sync::RwLockReadGuard<'_, BusyHandler> {
         self.busy_handler.read()
     }
 
@@ -5019,13 +4848,13 @@ impl Connection {
     }
 
     /// Configured progress-handler interval in VM steps; 0 when disabled.
-    pub(crate) fn progress_ops(&self) -> u64 {
+    pub fn progress_ops(&self) -> u64 {
         self.progress_handler.ops()
     }
 
     /// Returns true when the step-based progress handler requests interruption
     /// for the VM steps executed in `(prev_steps, vm_steps]`.
-    pub(crate) fn should_interrupt_for_progress(&self, prev_steps: u64, vm_steps: u64) -> bool {
+    pub fn should_interrupt_for_progress(&self, prev_steps: u64, vm_steps: u64) -> bool {
         self.progress_handler.should_interrupt(prev_steps, vm_steps)
     }
 
@@ -5038,7 +4867,7 @@ impl Connection {
     }
 
     /// Returns true if an interrupt is currently pending for this connection.
-    pub(crate) fn is_interrupted(&self) -> bool {
+    pub fn is_interrupted(&self) -> bool {
         self.interrupt_requested.load(Ordering::SeqCst)
     }
 
@@ -5095,7 +4924,7 @@ impl Connection {
         self.transaction_state.set(state);
     }
 
-    pub fn get_tx_state(&self) -> TransactionState {
+    pub(crate) fn get_tx_state(&self) -> TransactionState {
         self.transaction_state.get()
     }
 
@@ -5127,7 +4956,7 @@ impl Connection {
         self.mv_tx.read().map(|(tx_id, _)| tx_id)
     }
 
-    pub fn get_mv_tx(&self) -> Option<(u64, TransactionMode)> {
+    pub(crate) fn get_mv_tx(&self) -> Option<(u64, TransactionMode)> {
         *self.mv_tx.read()
     }
 
@@ -5135,15 +4964,6 @@ impl Connection {
     pub(crate) fn set_mv_tx(&self, tx_id_and_mode: Option<(u64, TransactionMode)>) {
         tracing::debug!("set_mv_tx: {:?}", tx_id_and_mode);
         *self.mv_tx.write() = tx_id_and_mode;
-    }
-
-    /// After an MVCC commit of the main database: forget the MVCC transaction,
-    /// mark the connection as outside a transaction, and release the pager's
-    /// read lock.
-    pub(crate) fn end_committed_main_mvcc_tx(&self, pager: &Pager) {
-        self.set_mv_tx(None);
-        self.set_tx_state(TransactionState::None);
-        pager.end_read_tx();
     }
 
     /// Get MVCC transaction ID for a specific database.
@@ -5154,18 +4974,17 @@ impl Connection {
         } else {
             self.attached_mv_txs
                 .read()
-                .as_deref()?
                 .get(&db)
                 .map(|(tx_id, _)| *tx_id)
         }
     }
 
     /// Get MVCC transaction ID and mode for a specific database.
-    pub fn get_mv_tx_for_db(&self, db: usize) -> Option<(u64, TransactionMode)> {
+    pub(crate) fn get_mv_tx_for_db(&self, db: usize) -> Option<(u64, TransactionMode)> {
         if db == crate::MAIN_DB_ID {
             self.get_mv_tx()
         } else {
-            self.attached_mv_txs.read().as_deref()?.get(&db).copied()
+            self.attached_mv_txs.read().get(&db).copied()
         }
     }
 
@@ -5177,12 +4996,10 @@ impl Connection {
             let mut txs = self.attached_mv_txs.write();
             match val {
                 Some(v) => {
-                    txs.get_or_insert_with(Box::default).insert(db, v);
+                    txs.insert(db, v);
                 }
                 None => {
-                    if let Some(txs) = txs.as_deref_mut() {
-                        txs.remove(&db);
-                    }
+                    txs.remove(&db);
                 }
             }
         }
@@ -5197,12 +5014,7 @@ impl Connection {
     /// callers in `close()`, `rollback_current_txn()`, and `op_auto_commit`
     /// should all delegate here.
     pub(crate) fn rollback_attached_mvcc_txs(&self, clear_schemas: bool) {
-        let txs: AttachedMvTxs = self
-            .attached_mv_txs
-            .read()
-            .as_deref()
-            .cloned()
-            .unwrap_or_default();
+        let txs: HashMap<usize, _> = self.attached_mv_txs.read().clone();
         let mut cleared_any_schema = false;
         for (&db_id, &(tx_id, _mode)) in &txs {
             if let Some(attached_mv_store) = self.mv_store_for_db(db_id) {
@@ -5221,9 +5033,7 @@ impl Connection {
                 attached_pager.end_read_tx();
             }
         }
-        if let Some(txs) = self.attached_mv_txs.write().as_deref_mut() {
-            txs.clear();
-        }
+        self.attached_mv_txs.write().clear();
         if cleared_any_schema {
             self.bump_prepare_context_generation();
         }
@@ -5320,7 +5130,6 @@ impl Connection {
             main_schema_snapshot: frame.main_schema_snapshot.clone(),
             temp_schema_snapshot: frame.temp_schema_snapshot.clone(),
             staged_schema_snapshot: frame.staged_schema_snapshot.clone(),
-            hooks_memo: frame.hooks_memo.clone(),
         };
         // ROLLBACK TO keeps the target savepoint itself on the stack;
         // only nested savepoints above it are discarded.
@@ -5328,31 +5137,8 @@ impl Connection {
         Some(info)
     }
 
-    fn clear_named_savepoints(&self) {
+    pub(crate) fn clear_named_savepoints(&self) {
         self.named_savepoints.write().clear();
-    }
-
-    /// Remove every savepoint of the ended transaction: the connection's
-    /// named savepoint frames and the savepoint stacks of the main, temp and
-    /// attached pagers.
-    fn close_all_savepoints(&self) {
-        self.clear_pager_savepoints(&self.pager.load())
-            .expect("clear_savepoints uses memory IO, which completes immediately");
-        self.clear_named_savepoints();
-    }
-
-    /// Clear the savepoint stacks of `main_pager` and of the temp and
-    /// attached pagers. The non-main pagers accumulate savepoints from the
-    /// mirror path, and the main pager's commit or rollback does not clear
-    /// them.
-    fn clear_pager_savepoints(&self, main_pager: &Pager) -> Result<()> {
-        main_pager.clear_savepoints()?;
-        self.with_all_attached_pagers_with_index(|pagers| -> Result<()> {
-            for (_, attached_pager) in pagers {
-                attached_pager.clear_savepoints()?;
-            }
-            Ok(())
-        })
     }
 
     /// Park a statement's index-method cursor on the connection until the
@@ -5478,27 +5264,9 @@ impl Connection {
             self.auto_commit.store(true, Ordering::SeqCst);
         }
         self.rollback_attached_wal_txns();
-        // The temp pager was rolled back with the attached pagers above, so
-        // its schema cookie is back at the committed value. The in-memory temp
-        // schema must go back to the committed snapshot too; otherwise it keeps
-        // DDL from this transaction and every later temp read reports a schema
-        // change.
-        self.rollback_temp_schema();
         self.index_methods_on_transaction_rolled_back();
-        // A pager rolls back its savepoints only when it held a write
-        // transaction, so the main pager keeps them when only an attached
-        // database was written, and the reverse. A savepoint left on a pager
-        // makes the next SAVEPOINT that starts a transaction a nested one, and
-        // its RELEASE then does not commit.
-        self.close_all_savepoints();
         self.set_tx_state(TransactionState::None);
-        self.set_tx_read_only(false);
         self.clear_tx_poison();
-        self.set_defer_foreign_keys(false);
-        // The entire transaction is being rolled back, so every materialized
-        // view delta captured within it is void. Leaving them behind would
-        // apply phantom changes to the views at the next successful commit.
-        self.transaction_changes.clear();
     }
 
     /// Roll back transaction state for helpers that start a manual `BEGIN`
@@ -5512,7 +5280,7 @@ impl Connection {
         pager: &Arc<Pager>,
         clear_attached_schemas: bool,
     ) {
-        let main_has_implicit_state = !self.get_tx_state().no_btree_tx_open()
+        let main_has_implicit_state = self.get_tx_state() != TransactionState::None
             || self.get_mv_tx().is_some()
             || pager.holds_read_lock()
             || pager.holds_write_lock();
@@ -5524,57 +5292,22 @@ impl Connection {
                 self.rollback_attached_mvcc_txs(clear_attached_schemas);
             }
             self.rollback_attached_wal_txns();
-            self.rollback_temp_schema();
             self.index_methods_on_transaction_rolled_back();
             self.set_tx_state(TransactionState::None);
             self.auto_commit.store(true, Ordering::SeqCst);
-            self.set_tx_read_only(false);
-            self.set_defer_foreign_keys(false);
         }
 
-        self.finish_transaction(pager, true)
-            .expect("clear_savepoints uses memory IO, which completes immediately");
-    }
-
-    /// Clear the state of the transaction that a COMMIT or a ROLLBACK ended:
-    /// the savepoints of the pagers and of the connection, the deferred
-    /// foreign key violations, the CDC transaction id and the rollback-only
-    /// marker. Then give the outcome of the transaction to the index methods.
-    ///
-    /// The end of a transaction can wait for IO and resume in a second run of
-    /// the instruction that ends it. Both runs call this method, so that both
-    /// clear the same state.
-    #[turso_macros::spec(ensures: |out| out.is_err()
-        || (self.named_savepoints.read().is_empty()
-            && self.deferred_fk_violations() == DeferredFkViolations::default()
-            && self.get_cdc_transaction_id() == -1
-            && !self.tx_is_poisoned()))]
-    pub(crate) fn finish_transaction(&self, pager: &Pager, rolled_back: bool) -> Result<()> {
-        // A pager that did not write in the transaction keeps its savepoints
-        // after the commit. A stale savepoint makes the next SAVEPOINT that
-        // starts a transaction a nested one, and a later ROLLBACK TO can
-        // match it and undo pages of another transaction (see the fuzz test
-        // `named_savepoint_differential_fuzz`). In MVCC mode the savepoints
-        // are in the MvStore and end with its transaction.
-        if self.mv_store().is_none() {
-            self.clear_pager_savepoints(pager)?;
-        }
-        self.clear_deferred_fk_violations();
-        self.set_cdc_transaction_id(-1);
-        if rolled_back {
-            self.index_methods_on_transaction_rolled_back();
-        } else {
-            self.index_methods_on_transaction_committed();
-        }
+        self.rollback_temp_schema();
         self.clear_tx_poison();
+        self.set_cdc_transaction_id(-1);
         self.clear_named_savepoints();
-        Ok(())
+        self.clear_deferred_foreign_key_violations();
     }
 
     /// Iterate over all attached MVCC transactions, calling `f(db_id, tx_id)` for each.
     pub(crate) fn for_each_attached_mv_tx(&self, mut f: impl FnMut(usize, u64)) {
         let txs = self.attached_mv_txs.read();
-        for (&db_id, &(tx_id, _)) in txs.iter().flat_map(|txs| txs.iter()) {
+        for (&db_id, &(tx_id, _)) in txs.iter() {
             f(db_id, tx_id);
         }
     }
@@ -5584,7 +5317,6 @@ impl Connection {
     pub(crate) fn next_attached_mv_tx(&self) -> Option<(usize, u64, TransactionMode)> {
         self.attached_mv_txs
             .read()
-            .as_deref()?
             .iter()
             .next()
             .map(|(&db_id, &(tx_id, mode))| (db_id, tx_id, mode))
@@ -5592,7 +5324,7 @@ impl Connection {
 
     /// Get the MvStore for a specific database.
     /// Returns None for databases without MVCC or for bootstrap connections.
-    pub fn mv_store_for_db(&self, db: usize) -> Option<Arc<MvStore>> {
+    pub(crate) fn mv_store_for_db(&self, db: usize) -> Option<Arc<MvStore>> {
         if self.is_mvcc_bootstrap_connection() {
             return None;
         }
@@ -5607,16 +5339,6 @@ impl Connection {
                     .and_then(|entry| entry.db.get_mv_store().as_ref().cloned())
             }
         }
-    }
-
-    /// Turns off the automatic checkpoint of the MVCC logical log, like
-    /// `PRAGMA mvcc_checkpoint_threshold = -1` but without running SQL, so
-    /// the role the connection's user set does not limit it. The threshold
-    /// belongs to the database, so this applies to all of its connections.
-    /// Explicit checkpoints still run. Fails when the database does not use
-    /// MVCC.
-    pub fn disable_mvcc_auto_checkpoint(&self) -> Result<()> {
-        self.set_mvcc_checkpoint_threshold(-1)
     }
 
     pub(crate) fn set_mvcc_checkpoint_threshold(&self, threshold: i64) -> Result<()> {
@@ -5685,61 +5407,19 @@ pub type Row = vdbe::Row;
 
 pub type StepResult = vdbe::StepResult;
 
-/// The functions, collations and modules of a connection or of a database.
-///
-/// Each map is in an [Arc], so that a connection shares the maps of the
-/// built-in symbols of its database. A change to a map copies it first, with
-/// [Arc::make_mut], so that the change is visible only to its owner.
-#[derive(Clone)]
+#[derive(Default)]
 pub struct SymbolTable {
-    pub functions: Arc<HashMap<String, Arc<function::ExternalFunc>>>,
-    /// The functions that typed calls run, by the id the dialect registered
-    /// them with. A call by name does not find them.
-    pub(crate) functions_by_id: Arc<HashMap<ast::FunctionId, Arc<function::ExternalFunc>>>,
-    /// Custom collations by normalized name.
-    collations: Arc<HashMap<String, Arc<function::ExternalCollation>>>,
-    pub(crate) vtabs: Arc<HashMap<String, Arc<VirtualTable>>>,
-    pub vtab_modules: Arc<HashMap<String, Arc<crate::ext::VTabImpl>>>,
-    pub index_methods: Arc<HashMap<String, Arc<dyn IndexMethod>>>,
-    /// The overlay of each stored table of the root namespace of the main
-    /// database that has one, by the normalized name of the table. See
-    /// [`crate::OpenOptions::table_overlay`].
-    pub(crate) table_overlays: Arc<HashMap<String, Arc<VirtualTable>>>,
-}
-
-/// An [Arc] of the empty map of type `$map`, which all the callers share.
-/// [Arc::make_mut] copies the map before the first change of a caller.
-macro_rules! shared_empty_map {
-    ($map:ty) => {{
-        static EMPTY: std::sync::LazyLock<Arc<$map>> = std::sync::LazyLock::new(Arc::default);
-        Arc::clone(&EMPTY)
-    }};
-}
-
-impl Default for SymbolTable {
-    /// A table with no symbols. Its maps are the shared empty maps, so that
-    /// a new table, as each database makes one, allocates a map only when
-    /// it adds a symbol to it.
-    fn default() -> Self {
-        Self {
-            functions: shared_empty_map!(HashMap<String, Arc<function::ExternalFunc>>),
-            functions_by_id: shared_empty_map!(
-                HashMap<ast::FunctionId, Arc<function::ExternalFunc>>
-            ),
-            collations: shared_empty_map!(HashMap<String, Arc<function::ExternalCollation>>),
-            vtabs: shared_empty_map!(HashMap<String, Arc<VirtualTable>>),
-            vtab_modules: shared_empty_map!(HashMap<String, Arc<crate::ext::VTabImpl>>),
-            index_methods: shared_empty_map!(HashMap<String, Arc<dyn IndexMethod>>),
-            table_overlays: shared_empty_map!(HashMap<String, Arc<VirtualTable>>),
-        }
-    }
+    pub functions: HashMap<String, Arc<function::ExternalFunc>>,
+    pub collations: HashMap<u32, Arc<function::ExternalCollation>>,
+    pub vtabs: HashMap<String, Arc<VirtualTable>>,
+    pub vtab_modules: HashMap<String, Arc<crate::ext::VTabImpl>>,
+    pub index_methods: HashMap<String, Arc<dyn IndexMethod>>,
 }
 
 impl std::fmt::Debug for SymbolTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SymbolTable")
             .field("functions", &self.functions)
-            .field("functions_by_id", &self.functions_by_id)
             .field("collations", &self.collations)
             .finish()
     }
@@ -5769,110 +5449,60 @@ pub fn resolve_ext_path(extpath: &str) -> Result<std::path::PathBuf> {
 
 impl SymbolTable {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            functions: HashMap::default(),
+            collations: HashMap::default(),
+            vtabs: HashMap::default(),
+            vtab_modules: HashMap::default(),
+            index_methods: HashMap::default(),
+        }
     }
     pub fn resolve_function(
         &self,
         name: &str,
         arg_count: usize,
     ) -> Option<Arc<function::ExternalFunc>> {
-        self.function_named(name)
-            .filter(|func| func.func.matches_arg_count(arg_count))
+        self.functions
+            .get(name)
             .cloned()
-    }
-
-    /// The function registered under `id` that takes `arg_count` arguments.
-    pub(crate) fn resolve_function_id(
-        &self,
-        id: ast::FunctionId,
-        arg_count: usize,
-    ) -> Option<Arc<function::ExternalFunc>> {
-        self.functions_by_id
-            .get(&id)
+            .or_else(|| {
+                self.functions
+                    .get(&crate::util::normalize_ident(name))
+                    .cloned()
+            })
             .filter(|func| func.func.matches_arg_count(arg_count))
-            .cloned()
     }
 
-    /// The function with the name `name`, whatever number of arguments it
-    /// takes.
-    pub(crate) fn function_named(&self, name: &str) -> Option<&Arc<function::ExternalFunc>> {
-        self.functions.get(name).or_else(|| {
-            self.functions
-                .get(crate::util::fold_ascii_case(name).as_ref())
-        })
-    }
-
-    pub(crate) fn resolve_collation(&self, name: &str) -> Option<TextCollation> {
+    pub fn resolve_collation(&self, name: &str) -> Option<CollationSeq> {
+        let collation = CollationSeq::known_custom(name)?;
         self.collations
-            .get(crate::util::fold_ascii_case(name).as_ref())
-            .map(|external| external.collation)
+            .contains_key(&collation.id())
+            .then_some(collation)
     }
 
     pub fn extend(&mut self, other: &SymbolTable) {
-        extend_symbol_map(&mut self.functions, &other.functions);
-        extend_symbol_map(&mut self.functions_by_id, &other.functions_by_id);
-        extend_symbol_map(&mut self.collations, &other.collations);
-        extend_symbol_map(&mut self.vtabs, &other.vtabs);
-        extend_symbol_map(&mut self.vtab_modules, &other.vtab_modules);
-        extend_symbol_map(&mut self.index_methods, &other.index_methods);
-        extend_symbol_map(&mut self.table_overlays, &other.table_overlays);
+        for (name, func) in &other.functions {
+            self.functions.insert(name.clone(), func.clone());
+        }
+        for (id, collation) in &other.collations {
+            self.collations.insert(*id, collation.clone());
+        }
+        for (name, vtab) in &other.vtabs {
+            self.vtabs.insert(name.clone(), vtab.clone());
+        }
+        for (name, module) in &other.vtab_modules {
+            self.vtab_modules.insert(name.clone(), module.clone());
+        }
+        for (name, module) in &other.index_methods {
+            self.index_methods.insert(name.clone(), module.clone());
+        }
     }
-}
-
-/// Adds the entries of `source` to `target`. An empty `target` shares the map
-/// of `source` instead of a copy of it.
-pub(crate) fn extend_symbol_map<K: Clone + Eq + std::hash::Hash, V: Clone>(
-    target: &mut Arc<HashMap<K, V>>,
-    source: &Arc<HashMap<K, V>>,
-) {
-    if source.is_empty() {
-        return;
-    }
-    if target.is_empty() {
-        *target = Arc::clone(source);
-        return;
-    }
-    let target = Arc::make_mut(target);
-    for (key, value) in source.iter() {
-        target.insert(key.clone(), value.clone());
-    }
-}
-
-/// `SELECT * FROM <table>`.
-fn select_all_from(table: &str) -> ast::Stmt {
-    ast::Stmt::Select(ast::Select {
-        with: None,
-        body: ast::SelectBody {
-            select: ast::OneSelect::Select {
-                distinctness: None,
-                columns: vec![ast::ResultColumn::Star],
-                from: Some(ast::FromClause {
-                    select: Box::new(ast::SelectTable::Table(
-                        ast::QualifiedName::single(ast::Name::exact(table.to_string())),
-                        None,
-                        None,
-                    )),
-                    joins: vec![],
-                }),
-                where_clause: None,
-                group_by: None,
-                window_clause: vec![],
-            },
-            compounds: vec![],
-        },
-        order_by: vec![],
-        limit: None,
-    })
 }
 
 #[cfg(all(test, feature = "fs"))]
 mod tests {
     use super::*;
-    use crate::attach::AttachDatabaseState;
-    use crate::dialect::cannot_parse::DialectThatCannotParse;
-    use crate::security::roles::SessionRole;
-    use crate::ConnectOpts;
-    use crate::IOResult;
+    use crate::SqliteDialect;
     use tempfile::TempDir;
 
     fn open_connection_with_opts(path: &std::path::Path, opts: DatabaseOpts) -> Arc<Connection> {
@@ -5883,15 +5513,24 @@ mod tests {
             OpenFlags::default(),
             opts,
             None,
-            Arc::new(DialectThatCannotParse),
+            Arc::new(SqliteDialect),
         )
         .unwrap();
-        db.connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap()
+        db.connect().unwrap()
     }
 
     fn open_connection(path: &std::path::Path) -> Arc<Connection> {
         open_connection_with_opts(path, DatabaseOpts::new())
+    }
+
+    fn drive_attach(conn: &Arc<Connection>, path: &str, alias: &str) -> Result<()> {
+        let mut state = AttachDatabaseState::default();
+        loop {
+            match conn.attach_database(path, alias, &mut state)? {
+                IOResult::Done(()) => return Ok(()),
+                IOResult::IO(io) => io.wait(conn.db.io.as_ref())?,
+            }
+        }
     }
 
     fn drive_attach_with_config(
@@ -5909,49 +5548,119 @@ mod tests {
         }
     }
 
+    fn query_single_i64(conn: &Arc<Connection>, sql: &str) -> i64 {
+        let mut stmt = conn.prepare(sql).unwrap();
+        match stmt.step().unwrap() {
+            StepResult::Row => stmt.row().unwrap().get::<i64>(0).unwrap(),
+            other => panic!("expected a row, got {other:?}"),
+        }
+    }
+
+    fn text_value(value: &Value) -> &str {
+        match value {
+            Value::Text(text) => text.as_str(),
+            other => panic!("expected text value, got {other:?}"),
+        }
+    }
+
     // given a attached 'alias', return the Database and Pager for that attached database
     fn attached_entry(conn: &Connection, alias: &str) -> (Arc<Database>, Arc<Pager>) {
-        let index = conn.qualifiers.database_id(alias).unwrap();
         let catalog = conn.attached_databases.read();
+        let index = *catalog.name_to_index.get(alias).unwrap();
         let entry = catalog.index_to_data.get(&index).unwrap();
         (entry.db.clone(), entry.pager.clone())
     }
 
-    /// A statement on a sequence backing table can fail because the statement
-    /// allocator gives no memory. That is not corruption, so the error must
-    /// stay `OutOfMemory`: the concurrent simulator stops at a `Corrupt` error.
     #[test]
-    fn sequence_backing_table_error_keeps_out_of_memory() {
-        let err = Connection::sequence_backing_table_corrupt(
-            "__turso_internal_seq_s",
-            "s",
-            "cannot prepare descriptor SELECT",
-            &LimboError::OutOfMemory,
-        );
-        assert!(matches!(err, LimboError::OutOfMemory), "{err}");
+    fn test_named_memory_databases_on_same_io_are_distinct() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let draft_db =
+            Database::open_file(io.clone(), ":memory:sync-draft", Arc::new(SqliteDialect)).unwrap();
+        let synced_db =
+            Database::open_file(io, ":memory:sync-synced", Arc::new(SqliteDialect)).unwrap();
+        assert!(!Arc::ptr_eq(&draft_db, &synced_db));
 
-        let err = Connection::sequence_backing_table_corrupt(
-            "__turso_internal_seq_s",
-            "s",
-            "descriptor row read failed",
-            &LimboError::InternalError("no row".to_string()),
-        );
-        assert!(matches!(err, LimboError::Corrupt(_)), "{err}");
+        let draft = draft_db.connect().unwrap();
+        let synced = synced_db.connect().unwrap();
+
+        for conn in [&draft, &synced] {
+            assert_eq!(conn.get_database_canonical_path(), "");
+            assert_eq!(
+                conn.list_all_databases(),
+                vec![(MAIN_DB_ID, "main".to_string(), String::new())]
+            );
+        }
+
+        draft
+            .execute("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES(11)")
+            .unwrap();
+        synced
+            .execute("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES(22)")
+            .unwrap();
+
+        assert_eq!(query_single_i64(&draft, "SELECT x FROM t"), 11);
+        assert_eq!(query_single_i64(&synced, "SELECT x FROM t"), 22);
     }
 
     #[test]
-    fn close_marks_connection_closed_and_decrements_count_once() {
-        let directory = TempDir::new().unwrap();
-        let connection = open_connection(&directory.path().join("close.db"));
-        let database = connection.db.clone();
-        assert_eq!(database.n_connections.load(Ordering::SeqCst), 1);
-        connection.close().unwrap();
-        assert!(connection.is_closed());
-        assert_eq!(database.n_connections.load(Ordering::SeqCst), 0);
-        connection.close().unwrap();
-        assert_eq!(database.n_connections.load(Ordering::SeqCst), 0);
-        drop(connection);
-        assert_eq!(database.n_connections.load(Ordering::SeqCst), 0);
+    fn test_named_memory_database_reopened_on_same_io_sees_same_rows() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+
+        let first_db =
+            Database::open_file(io.clone(), ":memory:reopen", Arc::new(SqliteDialect)).unwrap();
+        let first = first_db.connect().unwrap();
+        first
+            .execute("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES(99)")
+            .unwrap();
+
+        let second_db = Database::open_file(io, ":memory:reopen", Arc::new(SqliteDialect)).unwrap();
+        let second = second_db.connect().unwrap();
+        assert_eq!(query_single_i64(&second, "SELECT x FROM t"), 99);
+    }
+
+    #[test]
+    fn test_attach_named_memory_database_reports_empty_path() {
+        let temp_dir = TempDir::new().unwrap();
+        let main_path = temp_dir.path().join("main.db");
+        let conn = open_connection_with_opts(&main_path, DatabaseOpts::new().with_attach(true));
+
+        conn.execute("ATTACH ':memory:aux' AS aux").unwrap();
+        conn.execute("CREATE TABLE aux.t(x INTEGER); INSERT INTO aux.t VALUES(5)")
+            .unwrap();
+
+        assert_eq!(query_single_i64(&conn, "SELECT x FROM aux.t"), 5);
+        let database_list = conn.pragma_query("database_list").unwrap();
+        let aux = database_list
+            .iter()
+            .find(|row| text_value(&row[1]) == "aux")
+            .expect("attached aux database must be listed");
+        assert_eq!(text_value(&aux[2]), "");
+    }
+
+    #[test]
+    fn test_named_memory_parent_can_attach_real_file_database() {
+        let temp_dir = TempDir::new().unwrap();
+        let aux_path = temp_dir.path().join("aux.db");
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file_with_flags(
+            io,
+            ":memory:named-main",
+            OpenFlags::default(),
+            DatabaseOpts::new().with_attach(true),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let conn = db.connect().unwrap();
+
+        conn.execute(format!("ATTACH '{}' AS aux", aux_path.to_str().unwrap()))
+            .unwrap();
+        conn.execute("CREATE TABLE aux.t(x INTEGER); INSERT INTO aux.t VALUES(7)")
+            .unwrap();
+        conn.execute("DETACH aux").unwrap();
+
+        let reopened = open_connection(&aux_path);
+        assert_eq!(query_single_i64(&reopened, "SELECT x FROM t"), 7);
     }
 
     #[test]
@@ -5985,182 +5694,199 @@ mod tests {
             "cannot attach database 'aux': reserved space 0 is smaller than attached database minimum 8"
         );
     }
-}
-
-#[cfg(all(test, shuttle))]
-mod shuttle_encryption_tests {
-    use super::*;
-    use crate::thread;
 
     #[test]
-    fn seeded_connections_authenticate_independent_keys() {
-        seeded("connections authenticate independent keys", || {
-            let (db, _, _) = connections();
-            let first_db = db.clone();
-            let second_db = db.clone();
-            assert_eq!(
-                race(
-                    move || first_db
-                        .connect(
-                            ConnectOpts::new(crate::SessionRole::Superuser)
-                                .with_encryption_key(Some(key(1)))
-                        )
-                        .is_ok(),
-                    move || second_db
-                        .connect(
-                            ConnectOpts::new(crate::SessionRole::Superuser)
-                                .with_encryption_key(Some(key(2)))
-                        )
-                        .is_ok()
-                ),
-                [true, false]
-            );
-            assert_single_binding(&db, CipherMode::Aegis256, 1);
-        });
+    fn test_fresh_mvcc_attach_installs_wal_before_bootstrap() {
+        // this is a test to check that mvcc db on attach with a fresh db, makes the
+        // attached db also mvcc
+        let temp_dir = TempDir::new().unwrap();
+        let main_path = temp_dir.path().join("main.db");
+        let aux_path = temp_dir.path().join("aux.db");
+        let conn = open_connection(&main_path);
+
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        drive_attach(&conn, aux_path.to_str().unwrap(), "aux").unwrap();
+
+        let (attached_db, pager) = attached_entry(&conn, "aux");
+        assert!(attached_db.get_mv_store().as_ref().is_some());
+        assert!(pager.has_wal());
+
+        conn.execute("CREATE TABLE aux.t(x INTEGER)").unwrap();
+        conn.execute("INSERT INTO aux.t VALUES(1)").unwrap();
+        conn.execute("PRAGMA aux.wal_checkpoint(TRUNCATE)").unwrap();
     }
 
     #[test]
-    fn seeded_encrypted_schema_publication() {
-        seeded("schema publication", || {
-            let (db, writer, _) = connections();
-            let observer = db.clone();
-            assert_eq!(
-                race(
-                    move || {
-                        let pager = writer.get_pager();
-                        writer.db.io.block(|| pager.maybe_allocate_page1()).unwrap();
-                        writer
-                            .with_schema_mut(|schema| schema.schema_version += 1)
-                            .unwrap();
-                        writer.publish_schema_if_newer();
-                        true
-                    },
-                    move || observer
-                        .connect(
-                            ConnectOpts::new(crate::SessionRole::Superuser)
-                                .with_encryption_key(Some(key(2)))
-                        )
-                        .is_ok()
-                ),
-                [true, false]
-            );
-            assert_eq!(db.clone_schema().schema_version, 1);
-            assert_single_binding(&db, CipherMode::Aegis256, 1);
-        });
+    fn test_fresh_mvcc_attach_reuses_database_shared_wal() {
+        let temp_dir = TempDir::new().unwrap();
+        let main_path = temp_dir.path().join("main.db");
+        let aux_path = temp_dir.path().join("aux.db");
+        let conn = open_connection(&main_path);
+
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        drive_attach(&conn, aux_path.to_str().unwrap(), "aux").unwrap();
+        conn.execute("CREATE TABLE aux.t(x INTEGER)").unwrap();
+        conn.execute("INSERT INTO aux.t VALUES(1)").unwrap();
+
+        let (attached_db, pager) = attached_entry(&conn, "aux");
+        let pager_shared_ptr = pager
+            .wal_shared_ptr()
+            .expect("fresh MVCC attach must expose WAL shared state in tests");
+        let db_shared_ptr = Arc::as_ptr(&attached_db.shared_wal) as usize;
+
+        assert_eq!(pager_shared_ptr, db_shared_ptr);
     }
 
-    fn connections() -> (Arc<Database>, Arc<Connection>, Arc<Connection>) {
-        let db = Database::open(
-            Arc::new(crate::MemoryIO::new()),
-            ":memory:",
-            crate::OpenOptions::new(Arc::new(
-                crate::dialect::cannot_parse::DialectThatCannotParse,
-            ))
-            .db_opts(DatabaseOpts::new().with_encryption(true))
-            .encryption(crate::EncryptionOpts {
-                cipher: "aegis256".into(),
-                hexkey: "01".repeat(32),
-            }),
+    #[test]
+    fn test_temp_tables_are_connection_local_and_shadow_main() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("main.db");
+        let conn1 = open_connection(&db_path);
+
+        conn1.execute("CREATE TABLE t(x INTEGER)").unwrap();
+        conn1.execute("INSERT INTO main.t VALUES(1)").unwrap();
+        let conn2 = open_connection(&db_path);
+        conn1.execute("CREATE TEMP TABLE t(x INTEGER)").unwrap();
+        conn1.execute("INSERT INTO temp.t VALUES(2)").unwrap();
+
+        assert_eq!(query_single_i64(&conn1, "SELECT x FROM t"), 2);
+        assert_eq!(query_single_i64(&conn1, "SELECT x FROM main.t"), 1);
+        assert_eq!(query_single_i64(&conn2, "SELECT x FROM t"), 1);
+
+        let err = conn2
+            .prepare("SELECT x FROM temp.t")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no such table"),
+            "expected no such table error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_reprepare_after_temp_store_reset_does_not_panic() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("main.db");
+        let conn = open_connection(&db_path);
+
+        conn.execute("CREATE TEMP TABLE t(x INTEGER)").unwrap();
+        let mut stmt = conn.prepare("SELECT x FROM t").unwrap();
+
+        conn.execute("PRAGMA temp_store = MEMORY").unwrap();
+
+        let err = stmt.step().unwrap_err().to_string();
+        assert!(
+            err.contains("no such table"),
+            "expected no such table after temp reset, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_temp_trigger_abort_rolls_back_temp_writes_without_panicking() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("main.db");
+        let conn = open_connection(&db_path);
+
+        conn.execute("CREATE TEMP TABLE t(x INTEGER)").unwrap();
+        conn.execute("CREATE TEMP TABLE u(y INTEGER)").unwrap();
+        conn.execute(
+            "CREATE TRIGGER tr BEFORE INSERT ON temp.t BEGIN \
+             INSERT INTO u VALUES (NEW.x); \
+             SELECT RAISE(ABORT, 'boom'); \
+             END;",
         )
         .unwrap();
-        let first = db
-            .connect(
-                ConnectOpts::new(crate::SessionRole::Superuser).with_encryption_key(Some(key(1))),
-            )
-            .unwrap();
-        let second = db
-            .connect(
-                ConnectOpts::new(crate::SessionRole::Superuser).with_encryption_key(Some(key(1))),
-            )
-            .unwrap();
-        (db, first, second)
+
+        let err = conn.execute("INSERT INTO temp.t VALUES(1)").unwrap_err();
+        assert!(
+            err.to_string().contains("boom"),
+            "expected trigger abort error, got: {err}"
+        );
+        assert_eq!(query_single_i64(&conn, "SELECT COUNT(*) FROM temp.u"), 0);
+        assert_eq!(query_single_i64(&conn, "SELECT COUNT(*) FROM temp.t"), 0);
     }
 
-    fn key(byte: u8) -> EncryptionKey {
-        EncryptionKey::new_256([byte; 32])
+    #[test]
+    fn test_temp_trigger_abort_rolls_back_main_and_temp_writes() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("main.db");
+        let conn = open_connection(&db_path);
+
+        conn.execute("CREATE TABLE m(x INTEGER)").unwrap();
+        conn.execute("CREATE TEMP TABLE t(x INTEGER)").unwrap();
+        conn.execute("CREATE TEMP TABLE u(y INTEGER)").unwrap();
+        conn.execute(
+            "CREATE TRIGGER tr BEFORE INSERT ON temp.t BEGIN \
+             INSERT INTO m VALUES (NEW.x); \
+             INSERT INTO u VALUES (NEW.x); \
+             SELECT RAISE(ABORT, 'boom'); \
+             END;",
+        )
+        .unwrap();
+
+        let err = conn.execute("INSERT INTO temp.t VALUES(1)").unwrap_err();
+        assert!(
+            err.to_string().contains("boom"),
+            "expected trigger abort error, got: {err}"
+        );
+        assert_eq!(query_single_i64(&conn, "SELECT COUNT(*) FROM main.m"), 0);
+        assert_eq!(query_single_i64(&conn, "SELECT COUNT(*) FROM temp.u"), 0);
+        assert_eq!(query_single_i64(&conn, "SELECT COUNT(*) FROM temp.t"), 0);
     }
 
-    fn race(
-        first: impl FnOnce() -> bool + Send + 'static,
-        second: impl FnOnce() -> bool + Send + 'static,
-    ) -> [bool; 2] {
-        let first = thread::spawn(first);
-        let second = thread::spawn(second);
-        [first.join().unwrap(), second.join().unwrap()]
+    #[test]
+    fn test_distinct_triggers_with_same_name_in_different_schemas_can_fire_nested() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("main.db");
+        let conn = open_connection(&db_path);
+
+        conn.execute("CREATE TABLE src(x INTEGER)").unwrap();
+        conn.execute("CREATE TABLE dst(y INTEGER)").unwrap();
+        conn.execute("CREATE TABLE audit(z INTEGER)").unwrap();
+        conn.execute(
+            "CREATE TRIGGER shared_name AFTER INSERT ON dst BEGIN \
+             INSERT INTO audit VALUES (NEW.y); \
+             END;",
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TEMP TRIGGER shared_name AFTER INSERT ON main.src BEGIN \
+             INSERT INTO dst VALUES (NEW.x); \
+             END;",
+        )
+        .unwrap();
+
+        conn.execute("INSERT INTO src VALUES(7)").unwrap();
+
+        assert_eq!(query_single_i64(&conn, "SELECT COUNT(*) FROM main.dst"), 1);
+        assert_eq!(query_single_i64(&conn, "SELECT SUM(z) FROM main.audit"), 7);
     }
 
-    fn assert_single_binding(db: &Arc<Database>, cipher: CipherMode, winner: u8) {
-        let valid = db
-            .connect(
-                ConnectOpts::new(crate::SessionRole::Superuser)
-                    .with_encryption_key(Some(key(winner))),
-            )
-            .unwrap();
-        assert_eq!(valid.get_encryption_cipher_mode(), Some(cipher));
-        assert!(db
-            .connect(ConnectOpts::new(crate::SessionRole::Superuser))
-            .is_err());
-        assert!(db
-            .connect(
-                ConnectOpts::new(crate::SessionRole::Superuser)
-                    .with_encryption_key(Some(key(3 - winner)))
-            )
-            .is_err());
-    }
+    /// A committed `setval(X, false)` stores an unconsumed sequence value.
+    /// After sequence initialization reloads persisted state, the in-memory
+    /// sequence must still represent that value as unconsumed, so the next
+    /// `nextval()` returns `X` rather than advancing past it.
+    /// Disk-only sequence design: setval(value, is_called=false) must be
+    /// observable as the next nextval() result. Previously this exercised
+    /// the in-memory-atomic reseeding path; that path no longer exists,
+    /// but the user-visible contract still holds because every nextval
+    /// reads the backing-table watermark and applies is_called semantics
+    /// in op_sequence_compute_next.
+    #[test]
+    fn test_setval_uncalled_emits_stored_value_as_next() -> Result<()> {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("seq_init.db");
+        let conn = open_connection_with_opts(&path, DatabaseOpts::new());
 
-    fn seeded(name: &'static str, body: impl Fn() + Send + Sync + 'static) {
-        let iterations = if std::env::var("ENCRYPTION_TEST_FULL").as_deref() == Ok("1") {
-            256
-        } else {
-            8
-        };
-        let mut config = shuttle::Config::default();
-        config.stack_size = 1024 * 1024;
-        config.max_steps = shuttle::MaxSteps::FailAfter(10_000);
-        let scheduler = EncryptionScheduler {
-            inner: shuttle::scheduler::RandomScheduler::new(iterations),
-        };
-        let executions = shuttle::Runner::new(scheduler, config).run(body);
-        assert_eq!(executions, iterations);
-        eprintln!("encryption {name}: {executions} complete executions");
-    }
+        conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+        conn.execute("CREATE SEQUENCE s START 1 INCREMENT 3")?;
+        conn.execute("SELECT setval('s', 13, 0)")?;
 
-    /// Runs the test's root thread alone and lets other threads interleave
-    /// at labelled shared-state accesses.
-    struct EncryptionScheduler<S> {
-        inner: S,
-    }
-
-    impl<S: shuttle::scheduler::Scheduler> shuttle::scheduler::Scheduler for EncryptionScheduler<S> {
-        fn new_execution(&mut self) -> Option<shuttle::scheduler::Schedule> {
-            self.inner.new_execution()
-        }
-
-        fn next_task(
-            &mut self,
-            runnable: &[&shuttle::scheduler::Task],
-            current: Option<shuttle::scheduler::TaskId>,
-            yielding: bool,
-        ) -> Option<shuttle::scheduler::TaskId> {
-            if let Some(root) = runnable.iter().find(|task| usize::from(task.id()) == 0) {
-                return self.inner.next_task(&[root], current, yielding);
-            }
-            if let Some(current) = current {
-                let shared = shuttle::current::get_label_for_task::<
-                    crate::sync::EncryptionSchedulePoint,
-                >(current)
-                .is_some_and(|point| point.0);
-                if !shared {
-                    if let Some(task) = runnable.iter().find(|task| task.id() == current) {
-                        return self.inner.next_task(&[task], Some(current), yielding);
-                    }
-                }
-            }
-            self.inner.next_task(runnable, current, yielding)
-        }
-
-        fn next_u64(&mut self) -> u64 {
-            self.inner.next_u64()
-        }
+        let next_val = query_single_i64(&conn, "SELECT nextval('s')");
+        assert_eq!(
+            next_val, 13,
+            "setval(13, false) committed: next nextval must return 13"
+        );
+        Ok(())
     }
 }

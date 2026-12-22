@@ -1,12 +1,9 @@
 use crate::assert::assert_send_sync;
-use crate::connection::DeferredFkViolations;
-use crate::database::AuthenticatedHeader;
 #[cfg(target_vendor = "apple")]
 use crate::io::AtomicFileSyncType;
 use crate::io::FileSyncType;
 use crate::io::WriteBatch;
 use crate::storage::btree::PinGuard;
-use crate::storage::cursor_registry::CursorRegistry;
 use crate::storage::subjournal::Subjournal;
 use crate::storage::wal::{CheckpointLockSource, PreparedFrames};
 use crate::storage::{
@@ -20,7 +17,7 @@ use crate::storage::{
     wal::{CheckpointResult, RollbackTo, Wal, IOV_MAX},
 };
 use crate::sync::atomic::{
-    AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+    AtomicBool, AtomicIsize, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
 use crate::sync::Arc;
 use crate::sync::{Mutex, RwLock};
@@ -40,6 +37,7 @@ use crate::{
 use arc_swap::ArcSwapOption;
 use roaring::RoaringBitmap;
 use std::cell::UnsafeCell;
+use std::collections::HashMap;
 use tracing::{instrument, trace, Level};
 
 use super::btree::offset::{
@@ -57,7 +55,7 @@ use super::sqlite3_ondisk::{
 };
 use super::sqlite3_ondisk::{read_varint, read_varint_len, split_varint};
 use super::wal::{CheckpointMode, WalAutoActions};
-use crate::storage::encryption::{CipherMode, EncryptionContext, EncryptionKey, SQLITE_HEADER};
+use crate::storage::encryption::{CipherMode, EncryptionContext, EncryptionKey};
 
 /// SQLite's default maximum page count
 const DEFAULT_MAX_PAGE_COUNT: u32 = 0xfffffffe;
@@ -73,18 +71,17 @@ const PENDING_BYTE: u32 = 0x40000000;
 
 #[cfg(feature = "autovacuum")]
 use ptrmap::*;
-use turso_macros::spec;
 
 #[derive(Debug, Clone)]
-pub(crate) struct HeaderRef(PageRef);
+pub struct HeaderRef(PageRef);
 
 impl HeaderRef {
-    pub(crate) fn from_pager(pager: &Pager) -> IOResultOr<Self> {
+    pub fn from_pager(pager: &Pager) -> IOResultOr<Self> {
         let page = return_if_io!(pager.read_header_page());
         Ok(IOResult::Done(Self(page)))
     }
 
-    pub(crate) fn borrow(&self) -> &DatabaseHeader {
+    pub fn borrow(&self) -> &DatabaseHeader {
         // TODO: Instead of erasing mutability, implement `get_mut_contents` and return a shared reference.
         let content = self.0.get_contents();
         bytemuck::from_bytes::<DatabaseHeader>(&content.as_ptr()[0..DatabaseHeader::SIZE])
@@ -92,22 +89,22 @@ impl HeaderRef {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct HeaderRefMut(PageRef);
+pub struct HeaderRefMut(PageRef);
 
 impl HeaderRefMut {
-    pub(crate) fn from_pager(pager: &Pager) -> IOResultOr<Self> {
+    pub fn from_pager(pager: &Pager) -> IOResultOr<Self> {
         let page = return_if_io!(pager.read_header_page());
         pager.add_dirty(&page)?;
         Ok(IOResult::Done(Self(page)))
     }
 
-    pub(crate) fn borrow_mut(&self) -> &mut DatabaseHeader {
+    pub fn borrow_mut(&self) -> &mut DatabaseHeader {
         let content = self.0.get_contents();
         bytemuck::from_bytes_mut::<DatabaseHeader>(&mut content.as_ptr()[0..DatabaseHeader::SIZE])
     }
 
     /// Get a reference to the underlying page
-    pub(crate) fn page(&self) -> &PageRef {
+    pub fn page(&self) -> &PageRef {
         &self.0
     }
 }
@@ -117,7 +114,7 @@ impl HeaderRefMut {
 pub struct TableLeafCellHeader {
     pub rowid: i64,
     /// Offset of the first payload byte on the page.
-    pub(super) payload_start: usize,
+    pub payload_start: usize,
     /// Size of the whole payload, overflow pages included.
     pub payload_size: u64,
 }
@@ -140,12 +137,12 @@ mod page_inner {
         /// requests unpinning via [Page::unpin], the pin count will still be >0 if the outer
         /// code path has not yet requested to unpin the page as well.
         ///
-        /// Note that `PageCache::clear` evicts the pages even if pinned, so as long as
+        /// Note that [PageCache::clear] evicts the pages even if pinned, so as long as
         /// we clear the page cache on errors, pins will not 'leak'.
-        pub(in crate::storage) pin_count: AtomicUsize,
+        pub pin_count: AtomicUsize,
         /// The WAL frame number this page was loaded from (0 if loaded from main DB file)
         /// This tracks which version of the page we have in memory
-        pub(super) wal_tag: AtomicU64,
+        pub wal_tag: AtomicU64,
         /// The actual page data buffer. None if not loaded.
         buffer: Option<Arc<Buffer>>,
         /// Start and length of the bytes of `buffer`, kept next to it so a page
@@ -165,7 +162,7 @@ mod page_inner {
 
     // Methods moved from PageContent - these provide btree page access
     impl PageInner {
-        /// Creates a new PageInner from an `Arc<Buffer>`.
+        /// Creates a new PageInner from an Arc<Buffer>.
         pub fn new(buffer: Arc<Buffer>) -> Self {
             let mut inner = Self::unloaded(0);
             inner.set_buffer(buffer);
@@ -178,7 +175,7 @@ mod page_inner {
         }
 
         /// Creates a PageInner with no buffer loaded.
-        pub(super) fn unloaded(id: usize) -> Self {
+        pub fn unloaded(id: usize) -> Self {
             Self {
                 flags: AtomicUsize::new(0),
                 id,
@@ -199,7 +196,7 @@ mod page_inner {
         }
 
         /// Installs the page data buffer.
-        pub(in crate::storage) fn set_buffer(&mut self, buffer: Arc<Buffer>) {
+        pub fn set_buffer(&mut self, buffer: Arc<Buffer>) {
             self.data_ptr = std::ptr::NonNull::new(buffer.as_mut_ptr())
                 .expect("a page buffer is never at address zero");
             self.data_len = buffer.len();
@@ -207,7 +204,7 @@ mod page_inner {
         }
 
         /// Removes the page data buffer, leaving the page unloaded.
-        pub(in crate::storage) fn take_buffer(&mut self) -> Option<Arc<Buffer>> {
+        pub fn take_buffer(&mut self) -> Option<Arc<Buffer>> {
             self.data_ptr = std::ptr::NonNull::dangling();
             self.data_len = 0;
             self.buffer.take()
@@ -242,7 +239,7 @@ mod page_inner {
             self.id
         }
 
-        pub(in crate::storage) fn set_id(&mut self, id: usize) {
+        pub fn set_id(&mut self, id: usize) {
             self.id = id;
             self.header_offset = Self::header_offset_of(id);
         }
@@ -258,13 +255,6 @@ mod page_inner {
 }
 
 impl PageInner {
-    /// Removes the overflow cells and frees their list. Without this, a page
-    /// in the cache keeps the capacity of the list after a balance, and most
-    /// pages never get an overflow cell again.
-    pub(super) fn clear_overflow_cells(&mut self) {
-        self.overflow_cells = crate::alloc::vec![];
-    }
-
     /// Read a u8 from the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
     fn read_u8(&self, pos: usize) -> u8 {
@@ -327,14 +317,14 @@ impl PageInner {
 
     /// Read a u32 from the page content at the given absolute offset (no db header offset).
     #[inline]
-    pub(super) fn read_u32_no_offset(&self, pos: usize) -> u32 {
+    pub fn read_u32_no_offset(&self, pos: usize) -> u32 {
         let buf = self.as_ptr();
         u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]])
     }
 
     /// Write a u16 at the given absolute offset (no db header offset).
     #[inline(always)]
-    pub(super) fn write_u16_no_offset(&self, pos: usize, value: u16) {
+    pub fn write_u16_no_offset(&self, pos: usize, value: u16) {
         tracing::trace!("write_u16_no_offset(pos={}, value={})", pos, value);
         let buf = self.as_ptr();
         buf[pos..pos + 2].copy_from_slice(&value.to_be_bytes());
@@ -342,38 +332,38 @@ impl PageInner {
 
     /// Write a u32 at the given absolute offset (no db header offset).
     #[inline(always)]
-    pub(super) fn write_u32_no_offset(&self, pos: usize, value: u32) {
+    pub fn write_u32_no_offset(&self, pos: usize, value: u32) {
         tracing::trace!("write_u32_no_offset(pos={}, value={})", pos, value);
         let buf = self.as_ptr();
         buf[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
     }
 
-    pub(super) fn write_page_type(&self, value: u8) {
+    pub fn write_page_type(&self, value: u8) {
         self.write_u8(BTREE_PAGE_TYPE, value);
     }
 
-    pub(super) fn write_rightmost_ptr(&self, value: u32) {
+    pub fn write_rightmost_ptr(&self, value: u32) {
         self.write_u32(BTREE_RIGHTMOST_PTR, value);
     }
 
-    pub(super) fn write_first_freeblock(&self, value: u16) {
+    pub fn write_first_freeblock(&self, value: u16) {
         self.write_u16(BTREE_FIRST_FREEBLOCK, value);
     }
 
-    pub(super) fn write_freeblock(&self, offset: u16, size: u16, next_block: Option<u16>) {
+    pub fn write_freeblock(&self, offset: u16, size: u16, next_block: Option<u16>) {
         self.write_freeblock_next_ptr(offset, next_block.unwrap_or(0));
         self.write_freeblock_size(offset, size);
     }
 
-    pub(super) fn write_freeblock_size(&self, offset: u16, size: u16) {
+    pub fn write_freeblock_size(&self, offset: u16, size: u16) {
         self.write_u16_no_offset(offset as usize + 2, size);
     }
 
-    pub(super) fn write_freeblock_next_ptr(&self, offset: u16, next_block: u16) {
+    pub fn write_freeblock_next_ptr(&self, offset: u16, next_block: u16) {
         self.write_u16_no_offset(offset as usize, next_block);
     }
 
-    pub(super) fn read_freeblock(&self, offset: u16) -> (u16, u16) {
+    pub fn read_freeblock(&self, offset: u16) -> (u16, u16) {
         (
             self.read_u16_no_offset(offset as usize),
             self.read_u16_no_offset(offset as usize + 2),
@@ -381,18 +371,18 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub(super) fn write_cell_count(&self, value: u16) {
+    pub fn write_cell_count(&self, value: u16) {
         self.write_u16(BTREE_CELL_COUNT, value);
     }
 
     #[inline(always)]
-    pub(super) fn write_cell_content_area(&self, value: usize) {
+    pub fn write_cell_content_area(&self, value: usize) {
         turso_debug_assert!(value <= PageSize::MAX as usize);
         let value = value as u16;
         self.write_u16(BTREE_CELL_CONTENT_AREA, value);
     }
 
-    pub(super) fn write_fragmented_bytes_count(&self, value: u8) {
+    pub fn write_fragmented_bytes_count(&self, value: u8) {
         self.write_u8(BTREE_FRAGMENTED_BYTES_COUNT, value);
     }
 
@@ -407,7 +397,7 @@ impl PageInner {
     }
 
     #[inline]
-    pub(super) fn cell_pointer_array_size(&self) -> usize {
+    pub fn cell_pointer_array_size(&self) -> usize {
         self.cell_count() * CELL_PTR_SIZE_BYTES
     }
 
@@ -433,7 +423,7 @@ impl PageInner {
     }
 
     #[inline]
-    pub(super) fn header_size(&self) -> usize {
+    pub fn header_size(&self) -> usize {
         let is_interior = self.read_u8(BTREE_PAGE_TYPE) <= PageType::TableInterior as u8;
         (!is_interior as usize) * LEAF_PAGE_HEADER_SIZE_BYTES
             + (is_interior as usize) * INTERIOR_PAGE_HEADER_SIZE_BYTES
@@ -445,7 +435,7 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub(super) fn btree_free_space_fields(&self) -> BtreeFreeSpaceFields {
+    pub fn btree_free_space_fields(&self) -> BtreeFreeSpaceFields {
         let buf = self.as_ptr();
         let header = self.offset();
         let window = &buf[header..header + LEAF_PAGE_HEADER_SIZE_BYTES];
@@ -483,7 +473,7 @@ impl PageInner {
     }
 
     #[inline]
-    pub(super) fn rightmost_pointer_raw(&self) -> crate::Result<Option<*mut u8>> {
+    pub fn rightmost_pointer_raw(&self) -> crate::Result<Option<*mut u8>> {
         match self.page_type()? {
             PageType::IndexInterior | PageType::TableInterior => Ok(Some(unsafe {
                 self.as_ptr()
@@ -513,7 +503,7 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub(super) fn cell_table_interior_read_rowid(&self, idx: usize) -> crate::Result<i64> {
+    pub fn cell_table_interior_read_rowid(&self, idx: usize) -> crate::Result<i64> {
         turso_debug_assert!(matches!(self.page_type(), Ok(PageType::TableInterior)));
         let buf = self.as_ptr();
         let cell_pointer_array_start = self.header_size();
@@ -528,7 +518,7 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub(super) fn cell_interior_read_left_child_page(&self, idx: usize) -> crate::Result<u32> {
+    pub fn cell_interior_read_left_child_page(&self, idx: usize) -> crate::Result<u32> {
         turso_debug_assert!(matches!(
             self.page_type(),
             Ok(PageType::TableInterior) | Ok(PageType::IndexInterior)
@@ -552,14 +542,14 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub(super) fn cell_table_leaf_read_rowid(&self, idx: usize) -> crate::Result<i64> {
+    pub fn cell_table_leaf_read_rowid(&self, idx: usize) -> crate::Result<i64> {
         Ok(self.cell_table_leaf_read_header(idx)?.rowid)
     }
 
     /// The bytes at `start..start + size` of this page, None when the range
     /// is not inside it. The slice is valid as long as the page is alive.
     #[inline(always)]
-    pub(super) fn payload_on_page(&self, start: usize, size: usize) -> Option<&'static [u8]> {
+    pub fn payload_on_page(&self, start: usize, size: usize) -> Option<&'static [u8]> {
         let payload = self.as_ptr().get(start..start + size)?;
         // SAFETY: valid as long as page is alive
         Some(unsafe { std::mem::transmute::<&[u8], &'static [u8]>(payload) })
@@ -569,7 +559,7 @@ impl PageInner {
     ///
     /// Returns `None` for interior pages, cells with overflow pages, and corrupt cells.
     #[inline(always)]
-    pub(super) fn decode_leaf_cell_without_overflow(
+    pub fn decode_leaf_cell_without_overflow(
         &self,
         cell_index: usize,
         limits: &PayloadLimits,
@@ -611,10 +601,7 @@ impl PageInner {
     /// Reads the two varints that start a table leaf cell: the payload size
     /// and the rowid. The payload starts right after them.
     #[inline(always)]
-    pub(super) fn cell_table_leaf_read_header(
-        &self,
-        idx: usize,
-    ) -> crate::Result<TableLeafCellHeader> {
+    pub fn cell_table_leaf_read_header(&self, idx: usize) -> crate::Result<TableLeafCellHeader> {
         turso_debug_assert!(matches!(self.page_type(), Ok(PageType::TableLeaf)));
         let buf = self.as_ptr();
         let pointer_slot =
@@ -646,7 +633,7 @@ impl PageInner {
     ///
     /// Returns: (payload_slice, payload_size, first_overflow_page)
     #[inline(always)]
-    pub(super) fn cell_read_payload_ptr(
+    pub fn cell_read_payload_ptr(
         &self,
         idx: usize,
         limits: PayloadLimits,
@@ -658,7 +645,7 @@ impl PageInner {
     /// [`Self::cell_read_payload_ptr`] with the offset of the payload on
     /// the page in second place.
     #[inline(always)]
-    pub(super) fn cell_read_payload_at(
+    pub fn cell_read_payload_at(
         &self,
         cell_idx: usize,
         limits: PayloadLimits,
@@ -746,7 +733,7 @@ impl PageInner {
     }
 
     #[inline]
-    pub(super) fn cell_pointer_array_offset_and_size(&self) -> (usize, usize) {
+    pub fn cell_pointer_array_offset_and_size(&self) -> (usize, usize) {
         (
             self.cell_pointer_array_offset(),
             self.cell_pointer_array_size(),
@@ -754,12 +741,12 @@ impl PageInner {
     }
 
     #[inline]
-    pub(super) fn cell_pointer_array_offset(&self) -> usize {
+    pub fn cell_pointer_array_offset(&self) -> usize {
         self.offset() + self.header_size()
     }
 
     #[inline]
-    pub(super) fn cell_get_raw_start_offset(&self, idx: usize) -> usize {
+    pub fn cell_get_raw_start_offset(&self, idx: usize) -> usize {
         let cell_pointer_array_start = self.cell_pointer_array_offset();
         let cell_pointer = cell_pointer_array_start + (idx * CELL_PTR_SIZE_BYTES);
         self.read_u16_no_offset(cell_pointer) as usize
@@ -775,7 +762,7 @@ impl PageInner {
         Ok((start, len))
     }
 
-    pub(super) fn cell_get_raw_region_and_overflow(
+    pub fn cell_get_raw_region_and_overflow(
         &self,
         idx: usize,
         usable_size: usize,
@@ -794,10 +781,8 @@ impl PageInner {
         )
     }
 
-    // Always inlined: the balance and defragment loops call it once for each
-    // cell of a page, and a call returns its Result through memory.
-    #[inline(always)]
-    pub(super) fn _cell_get_raw_region_faster(
+    #[inline]
+    pub fn _cell_get_raw_region_faster(
         &self,
         idx: usize,
         usable_size: usize,
@@ -806,26 +791,9 @@ impl PageInner {
         min_local: usize,
         page_type: PageType,
     ) -> crate::Result<(usize, usize, Option<u32>)> {
+        let buf = self.as_ptr();
         turso_assert_less_than!(idx, cell_count);
         let start = self.cell_get_raw_start_offset(idx);
-        self.cell_get_raw_region_at(start, usable_size, max_local, min_local, page_type)
-    }
-
-    /// The region of the cell whose cell pointer holds `start`, as
-    /// [Self::_cell_get_raw_region_faster] gives it. A loop over the cells of
-    /// a page computes the offset of the cell pointer array once and reads
-    /// each pointer itself: [Self::cell_get_raw_start_offset] reads the page
-    /// type for each cell to find the array.
-    #[inline(always)]
-    pub(super) fn cell_get_raw_region_at(
-        &self,
-        start: usize,
-        usable_size: usize,
-        max_local: usize,
-        min_local: usize,
-        page_type: PageType,
-    ) -> crate::Result<(usize, usize, Option<u32>)> {
-        let buf = self.as_ptr();
         let mut overflows = false;
         let len = match page_type {
             PageType::IndexInterior => {
@@ -908,12 +876,12 @@ impl PageInner {
     }
 
     #[inline(always)]
-    pub(super) fn is_leaf(&self) -> bool {
+    pub fn is_leaf(&self) -> bool {
         self.read_u8(BTREE_PAGE_TYPE) > PageType::TableInterior as u8
     }
 
     #[inline(always)]
-    pub(super) fn leaf_and_cell_count(&self) -> (bool, usize) {
+    pub fn leaf_and_cell_count(&self) -> (bool, usize) {
         let buf = self.as_ptr();
         let base = self.offset();
         let header = &buf[base..base + BTREE_CELL_COUNT + 2];
@@ -926,12 +894,12 @@ impl PageInner {
     /// True for table pages (interior or leaf). A corrupt page type byte
     /// answers false; the record reader reports it when it parses the cell.
     #[inline(always)]
-    pub(super) fn is_table(&self) -> bool {
+    pub fn is_table(&self) -> bool {
         let page_type = self.read_u8(BTREE_PAGE_TYPE);
         page_type == PageType::TableLeaf as u8 || page_type == PageType::TableInterior as u8
     }
 
-    fn write_database_header(&self, header: &DatabaseHeader) {
+    pub fn write_database_header(&self, header: &DatabaseHeader) {
         let buf = self.as_ptr();
         buf[0..DatabaseHeader::SIZE].copy_from_slice(bytemuck::bytes_of(header));
     }
@@ -957,7 +925,7 @@ impl PageInner {
 }
 
 pub struct BtreeFreeSpaceFields {
-    pub(super) header_size: usize,
+    pub header_size: usize,
     pub cell_count: usize,
     pub first_freeblock: u16,
     pub cell_content_area: u32,
@@ -968,10 +936,10 @@ pub struct BtreeFreeSpaceFields {
 pub type PageContent = PageInner;
 
 /// WAL tag not set
-const TAG_UNSET: u64 = u64::MAX;
+pub const TAG_UNSET: u64 = u64::MAX;
 /// WAL write in progress, sentinel value set before starting a WAL write
 /// so we can detect if page was modified during the write
-const TAG_WRITE_PENDING: u64 = u64::MAX - 1;
+pub const TAG_WRITE_PENDING: u64 = u64::MAX - 1;
 
 /// Bit layout:
 /// epoch: 20
@@ -983,12 +951,12 @@ const EPOCH_MAX: u32 = (1u32 << EPOCH_BITS) - 1;
 const FRAME_MAX: u64 = (1u64 << FRAME_BITS) - 1;
 
 #[inline]
-fn pack_tag_pair(frame: u64, seq: u32) -> u64 {
+pub fn pack_tag_pair(frame: u64, seq: u32) -> u64 {
     ((seq as u64) << EPOCH_SHIFT) | (frame & FRAME_MAX)
 }
 
 #[inline]
-fn unpack_tag_pair(tag: u64) -> (u64, u32) {
+pub fn unpack_tag_pair(tag: u64) -> (u64, u32) {
     let epoch = ((tag >> EPOCH_SHIFT) & (EPOCH_MAX as u64)) as u32;
     let frame = tag & FRAME_MAX;
     (frame, epoch)
@@ -1049,12 +1017,12 @@ impl Page {
     }
 
     #[inline]
-    pub(super) fn set_locked(&self) {
+    pub fn set_locked(&self) {
         self.get().flags.fetch_or(PAGE_LOCKED, Ordering::Acquire);
     }
 
     #[inline]
-    pub(super) fn clear_locked(&self) {
+    pub fn clear_locked(&self) {
         self.get().flags.fetch_and(!PAGE_LOCKED, Ordering::Release);
     }
 
@@ -1065,7 +1033,7 @@ impl Page {
 
     #[inline]
     /// almost never should be called explicitly - instead [Pager::add_dirty] method must be used
-    pub(super) fn set_dirty(&self) {
+    pub fn set_dirty(&self) {
         tracing::debug!("set_dirty(page={})", self.get().id());
         self.clear_wal_tag();
         // Clear spilled flag since page is being modified again
@@ -1074,8 +1042,8 @@ impl Page {
     }
 
     #[inline]
-    /// caller must ensure that `Pager::dirty_pages` will be updated accordingly
-    pub(super) fn clear_dirty(&self) {
+    /// caller must ensure that [Pager::dirty_pages] will be updated accordingly
+    pub fn clear_dirty(&self) {
         tracing::debug!("clear_dirty(page={})", self.get().id());
         self.get().flags.fetch_and(!PAGE_DIRTY, Ordering::Release);
         self.clear_wal_tag();
@@ -1091,13 +1059,13 @@ impl Page {
 
     /// Returns true if the page has been spilled to WAL and is safe to evict even while dirty.
     #[inline]
-    pub(super) fn is_spilled(&self) -> bool {
+    pub fn is_spilled(&self) -> bool {
         self.get().flags.load(Ordering::Acquire) & PAGE_SPILLED != 0
     }
 
     /// Mark the page as spilled to WAL. Spilled pages remain dirty but may be evicted from cache.
     #[inline]
-    pub(super) fn set_spilled(&self) {
+    pub fn set_spilled(&self) {
         tracing::debug!("set_spilled(page={})", self.get().id());
         self.get().flags.fetch_or(PAGE_SPILLED, Ordering::Release);
     }
@@ -1114,7 +1082,7 @@ impl Page {
     }
 
     #[inline]
-    pub(super) fn set_loaded(&self) {
+    pub fn set_loaded(&self) {
         self.get().flags.fetch_or(PAGE_LOADED, Ordering::Release);
     }
 
@@ -1141,7 +1109,7 @@ impl Page {
     /// Decrement the pin count by 1. If the count reaches 0, the page is no longer
     /// pinned and is eligible for eviction from the page cache.
     #[inline]
-    pub(super) fn unpin(&self) {
+    pub fn unpin(&self) {
         let was_pinned = self.try_unpin();
 
         turso_assert!(
@@ -1154,7 +1122,7 @@ impl Page {
     /// Try to decrement the pin count by 1, but do nothing if it was already 0.
     /// Returns true if the pin count was decremented.
     #[inline]
-    pub(super) fn try_unpin(&self) -> bool {
+    pub fn try_unpin(&self) -> bool {
         self.get()
             .pin_count
             .fetch_update(Ordering::Release, Ordering::SeqCst, |current| {
@@ -1169,7 +1137,7 @@ impl Page {
 
     /// Returns true if the page is pinned and thus not eligible for eviction from the page cache.
     #[inline]
-    pub(super) fn is_pinned(&self) -> bool {
+    pub fn is_pinned(&self) -> bool {
         self.get().pin_count.load(Ordering::Acquire) > 0
     }
 
@@ -1177,7 +1145,7 @@ impl Page {
     /// Set the WAL tag from a (frame, epoch) pair.
     /// If inputs are invalid, stores TAG_UNSET, which will prevent
     /// the cached page from being used during checkpoint.
-    pub(super) fn set_wal_tag(&self, frame: u64, epoch: u32) {
+    pub fn set_wal_tag(&self, frame: u64, epoch: u32) {
         // use only first 20 bits for seq (max: 1048576)
         let e = epoch & EPOCH_MAX;
         self.get()
@@ -1192,7 +1160,7 @@ impl Page {
     }
 
     #[inline]
-    pub(super) fn clear_wal_tag(&self) {
+    pub fn clear_wal_tag(&self) {
         self.get().wal_tag.store(TAG_UNSET, Ordering::Release)
     }
 
@@ -1201,7 +1169,7 @@ impl Page {
     /// Returns false if the wal_tag is TAG_UNSET (page was modified since last WAL write).
     pub fn has_wal_tag(&self) -> bool {
         let tag = self.get().wal_tag.load(Ordering::Acquire);
-        let result = Self::wal_tag_holds_frame(tag);
+        let result = tag != TAG_UNSET && tag != TAG_WRITE_PENDING;
         tracing::debug!(
             "has_wal_tag(page={}) = {} (tag={:x})",
             self.get().id(),
@@ -1211,53 +1179,11 @@ impl Page {
         result
     }
 
-    /// Returns true if a rollback must remove the page from the page cache: the
-    /// page is dirty, locked, not loaded or pinned, or it has a WAL tag of a
-    /// frame after `committed_max_frame`. This is the check of
-    /// `PageCache::discard_uncommitted_pages`, which runs it for each cached
-    /// page, so it reads each field once and does not log.
-    #[inline]
-    pub(super) fn must_discard_on_rollback(&self, committed_max_frame: u64) -> bool {
-        let inner = self.get();
-        let flags = inner.flags.load(Ordering::Acquire);
-        if flags & (PAGE_DIRTY | PAGE_LOCKED) != 0 || flags & PAGE_LOADED == 0 {
-            return true;
-        }
-        if inner.pin_count.load(Ordering::Acquire) > 0 {
-            return true;
-        }
-        let tag = inner.wal_tag.load(Ordering::Acquire);
-        Self::wal_tag_holds_frame(tag) && unpack_tag_pair(tag).0 > committed_max_frame
-    }
-
-    /// Returns true if the page is not dirty and has a WAL tag of a frame after
-    /// `max_frame`. This is the check of
-    /// `PageCache::delete_clean_pages_after_wal_frame`, which runs it for each
-    /// cached page, so it reads each field once and does not log.
-    #[inline]
-    pub(super) fn is_clean_with_wal_frame_after(&self, max_frame: u64) -> bool {
-        let inner = self.get();
-        if inner.flags.load(Ordering::Acquire) & PAGE_DIRTY != 0 {
-            return false;
-        }
-        let tag = inner.wal_tag.load(Ordering::Acquire);
-        Self::wal_tag_holds_frame(tag) && unpack_tag_pair(tag).0 > max_frame
-    }
-
-    /// Returns true if `tag` holds the frame of a WAL write: it is neither
-    /// [TAG_UNSET] nor [TAG_WRITE_PENDING]. [Self::has_wal_tag],
-    /// [Self::must_discard_on_rollback] and [Self::is_clean_with_wal_frame_after]
-    /// use this one rule.
-    #[inline]
-    fn wal_tag_holds_frame(tag: u64) -> bool {
-        tag != TAG_UNSET && tag != TAG_WRITE_PENDING
-    }
-
     #[inline]
     /// Mark page as having a WAL write in progress.
     /// This is set before starting a spill/cacheflush so we can detect
     /// if the page was modified during the write.
-    fn set_write_pending(&self) {
+    pub fn set_write_pending(&self) {
         tracing::debug!("set_write_pending(page={})", self.get().id());
         self.get()
             .wal_tag
@@ -1291,7 +1217,7 @@ impl Page {
     }
 
     #[inline]
-    fn is_valid_for_checkpoint(&self, target_frame: u64, epoch: u32) -> bool {
+    pub fn is_valid_for_checkpoint(&self, target_frame: u64, epoch: u32) -> bool {
         let (f, s) = self.wal_tag_pair();
         f == target_frame && s == epoch && !self.is_dirty() && self.is_loaded() && !self.is_locked()
     }
@@ -1310,11 +1236,6 @@ enum CommitState {
     ScanAndIssueReads { db_size: u32 },
     /// Wait for all batched reads of evicted pages to complete.
     WaitBatchedReads { db_size: u32 },
-    /// Recompute the checksums that spills made stale when they wrote over
-    /// frames of this transaction, because the commit frames continue the
-    /// chain. This runs after the last step that can insert a page into the
-    /// cache, since an insert can spill and make checksums stale again.
-    RewriteStaleChecksums { db_size: u32 },
     /// Collect pages (now all available) and prepare WAL frames.
     PrepareFrames { db_size: u32 },
     /// All frames prepared, writes are in flight
@@ -1339,10 +1260,8 @@ enum CommitState {
 #[derive(Debug, Default)]
 struct CheckpointState {
     phase: CheckpointPhase,
-    /// The checkpoint result, set after WAL checkpoint completes. Boxed,
-    /// because each connection keeps a `CheckpointState` and the result
-    /// takes 56 bytes.
-    result: Option<Box<CheckpointResult>>,
+    /// The checkpoint result, set after WAL checkpoint completes
+    result: Option<CheckpointResult>,
     /// The checkpoint mode, used to determine if WAL truncation is needed
     mode: Option<CheckpointMode>,
     /// The checkpoint state machine should acquire the lock or use the one by caller
@@ -1421,18 +1340,12 @@ struct CommitInfo {
     /// The built `group`, cached so re-entries wait on the same completion.
     completion_group: Option<Completion>,
     /// The fsync in flight, if `WaitSync` has submitted one.
-    pending_sync: Option<PendingSync>,
+    pending_sync: Option<Completion>,
     state: CommitState,
     collected_pages: Vec<PageRef>,
     page_sources: Vec<PageSource>,
     page_source_cursor: usize,
     prepared_frames: Vec<PreparedFrames>,
-}
-
-/// A WAL fsync of a commit, with the `data_sync_retry` setting of that commit.
-struct PendingSync {
-    completion: Completion,
-    data_sync_retry: bool,
 }
 
 /// Represents a dirty page that will be committed to the log.
@@ -1447,18 +1360,7 @@ impl CommitInfo {
     fn reset(&mut self) {
         self.group = None;
         self.completion_group = None;
-        // A commit fsync that fails after it was submitted can end the
-        // statement before the commit steps again. The statement reset waits
-        // for the fsync before it rolls back, so the reset of the commit state
-        // is the first code that checks `data_sync_retry` for the failure.
-        if let Some(pending) = self.pending_sync.take() {
-            if let Some(err) = pending.completion.get_error() {
-                assert_sync_error_may_retry(
-                    pending.data_sync_retry,
-                    &LimboError::CompletionError(err),
-                );
-            }
-        }
+        self.pending_sync = None;
         self.state = CommitState::PrepareWal;
         self.collected_pages.clear();
         self.page_sources.clear();
@@ -1560,7 +1462,7 @@ enum SavepointKind {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum SavepointResult {
+pub enum SavepointResult {
     /// Releasing the named savepoint should commit the surrounding transaction.
     Commit,
     /// The named savepoint was released without committing the transaction.
@@ -1585,7 +1487,7 @@ struct SavepointSnapshot {
     start_offset: u64,
     db_size: u32,
     wal_pos: Option<SavepointWalPos>,
-    deferred_fk_violations: DeferredFkViolations,
+    deferred_fk_violations: isize,
 }
 
 struct Savepoint {
@@ -1606,8 +1508,8 @@ struct Savepoint {
     /// transaction has never held the write lock (no frames to rewind), or
     /// when the pager has no WAL.
     wal_pos: RwLock<Option<SavepointWalPos>>,
-    /// The deferred FK violations at the start of this savepoint.
-    deferred_fk_violations: DeferredFkViolations,
+    /// Deferred FK counter value at the start of this savepoint.
+    deferred_fk_violations: AtomicIsize,
 }
 
 impl Savepoint {
@@ -1616,7 +1518,7 @@ impl Savepoint {
         subjournal_offset: u64,
         db_size: u32,
         wal_pos: Option<SavepointWalPos>,
-        deferred_fk_violations: DeferredFkViolations,
+        deferred_fk_violations: isize,
     ) -> Self {
         Self {
             kind,
@@ -1625,15 +1527,15 @@ impl Savepoint {
             page_bitmap: RwLock::new(RoaringBitmap::new()),
             db_size: AtomicU32::new(db_size),
             wal_pos: RwLock::new(wal_pos),
-            deferred_fk_violations,
+            deferred_fk_violations: AtomicIsize::new(deferred_fk_violations),
         }
     }
 
-    fn add_dirty_page(&self, page_num: u32) {
+    pub fn add_dirty_page(&self, page_num: u32) {
         self.page_bitmap.write().insert(page_num);
     }
 
-    fn has_dirty_page(&self, page_num: u32) -> bool {
+    pub fn has_dirty_page(&self, page_num: u32) -> bool {
         self.page_bitmap.read().contains(page_num)
     }
 
@@ -1655,7 +1557,7 @@ impl Savepoint {
             start_offset: self.start_offset(),
             db_size: self.db_size.load(Ordering::Acquire),
             wal_pos: *self.wal_pos.read(),
-            deferred_fk_violations: self.deferred_fk_violations,
+            deferred_fk_violations: self.deferred_fk_violations.load(Ordering::Acquire),
         }
     }
 
@@ -1667,121 +1569,8 @@ impl Savepoint {
             page_bitmap: RwLock::new(RoaringBitmap::new()),
             db_size: AtomicU32::new(snapshot.db_size),
             wal_pos: RwLock::new(snapshot.wal_pos),
-            deferred_fk_violations: snapshot.deferred_fk_violations,
+            deferred_fk_violations: AtomicIsize::new(snapshot.deferred_fk_violations),
         }
-    }
-}
-
-pub struct SharedPagerState {
-    init_lock: Mutex<()>,
-    init_page_1: ArcSwapOption<Page>,
-    // Encryption
-    encryption_cipher: CipherMode,
-    /// Encrypted sample for checking keys before the first write and on cached opens.
-    encryption_verifier: Option<Box<[u8]>>,
-    page_size: AtomicU32,
-}
-
-impl SharedPagerState {
-    pub fn new(init_page_1: Option<PageRef>) -> Self {
-        Self::with_encryption(init_page_1, CipherMode::None, None)
-            .expect("plaintext pager initialization is infallible")
-    }
-
-    pub(crate) fn with_encryption(
-        init_page_1: Option<PageRef>,
-        cipher: CipherMode,
-        key: Option<&EncryptionKey>,
-    ) -> Result<Self> {
-        let page_size = init_page_1.as_ref().map_or(0, |page| {
-            let contents = page.get_contents();
-            bytemuck::from_bytes::<DatabaseHeader>(&contents.as_ptr()[0..DatabaseHeader::SIZE])
-                .page_size
-                .get()
-        });
-        let encryption_verifier = if cipher != CipherMode::None {
-            let page = default_page1(Some(&cipher));
-            let contents = page.get_contents();
-            let context = EncryptionContext::new(
-                cipher,
-                key.expect("encrypted pager initialization requires a key"),
-                contents.as_ptr().len(),
-            )?;
-            Some(
-                context
-                    .encrypt_page(contents.as_ptr(), 1)?
-                    .into_boxed_slice(),
-            )
-        } else {
-            None
-        };
-        Ok(Self {
-            init_lock: Mutex::new(()),
-            init_page_1: ArcSwapOption::new(init_page_1),
-            encryption_cipher: cipher,
-            encryption_verifier,
-            page_size: AtomicU32::new(page_size),
-        })
-    }
-
-    pub(crate) fn encryption_cipher(&self) -> CipherMode {
-        self.encryption_cipher
-    }
-
-    pub(crate) fn verify_encryption_key(&self, key: &EncryptionKey) -> Result<EncryptionContext> {
-        // The key is not stored in shared database state, so verify it by decrypting the sample.
-        let sample = self
-            .encryption_verifier
-            .as_deref()
-            .expect("encrypted database has a verifier");
-        let context = EncryptionContext::new(self.encryption_cipher, key, sample.len())?;
-        context.decrypt_page(sample, 1).map_err(|_| {
-            LimboError::CompletionError(CompletionError::DecryptionError { page_idx: 1 })
-        })?;
-        Ok(context)
-    }
-
-    pub(crate) fn page_size(&self) -> Option<PageSize> {
-        PageSize::new(self.page_size.load(Ordering::SeqCst))
-    }
-
-    pub(crate) fn initialized(&self) -> bool {
-        #[cfg(all(test, shuttle))]
-        crate::sync::encryption_schedule_point(true);
-        let initialized = self.init_page_1.load().is_none();
-        #[cfg(all(test, shuttle))]
-        {
-            crate::thread::yield_now();
-            crate::sync::encryption_schedule_point(false);
-        }
-        initialized
-    }
-
-    fn initial_page_1(&self) -> Option<PageRef> {
-        #[cfg(all(test, shuttle))]
-        crate::sync::encryption_schedule_point(true);
-        let page = self.init_page_1.load_full();
-        #[cfg(all(test, shuttle))]
-        {
-            crate::thread::yield_now();
-            crate::sync::encryption_schedule_point(false);
-        }
-        page
-    }
-
-    fn set_initial_page_1(&self, page: Option<PageRef>) {
-        #[cfg(all(test, shuttle))]
-        crate::sync::encryption_schedule_point(true);
-        self.init_page_1.store(page);
-        #[cfg(all(test, shuttle))]
-        {
-            crate::thread::yield_now();
-            crate::sync::encryption_schedule_point(false);
-        }
-    }
-
-    pub(crate) fn is_init_locked(&self) -> bool {
-        self.init_lock.try_lock().is_none()
     }
 }
 
@@ -1797,42 +1586,40 @@ pub struct Pager {
     /// A page cache for the database.
     page_cache: Arc<RwLock<PageCache>>,
     /// Buffer pool for temporary data storage.
-    pub(crate) buffer_pool: Arc<BufferPool>,
+    pub buffer_pool: Arc<BufferPool>,
     /// I/O interface for input/output operations.
     pub io: Arc<dyn crate::io::IO>,
     /// Reads that have begun (disk IO issued, page allocated) but whose
     /// `cache_insert` has not yet succeeded because the cache was full and we
     /// yielded waiting for a spill to complete. The next call to
     /// `read_page_nonblock(idx)` reuses the stored `(page, disk_read)` pair
-    /// instead of issuing a duplicate disk read. Only a read that yields for a
-    /// spill adds an entry, so the map of most pagers never allocates.
-    pending_reads: RwLock<rustc_hash::FxHashMap<i64, PendingRead>>,
+    /// instead of issuing a duplicate disk read.
+    pending_reads: RwLock<HashMap<i64, PendingRead>>,
     /// True while `pending_reads` may hold an entry. Set before an entry is
     /// added and cleared after the last one is removed, both under the write
     /// lock, so a reader that sees false can skip the lock: every page read
     /// checks for a pending entry first.
     has_pending_reads: AtomicBool,
-    #[cfg(any(test, feature = "test_helper"))]
+    #[cfg(test)]
     spill_yield: SpillYieldHook,
     /// Dirty pages as a bitmap, naturally sorted by page number.
-    dirty_pages: RwLock<RoaringBitmap>,
-    /// Counts every `add_dirty` call, monotonically: the dirty-page set
-    /// itself cannot tell whether a page was dirtied in a time window,
-    /// because spills shrink it.
-    pages_dirtied_count: AtomicU64,
+    dirty_pages: Arc<RwLock<RoaringBitmap>>,
     subjournal: RwLock<Option<Subjournal>>,
     savepoints: Arc<RwLock<Vec<Savepoint>>>,
     commit_info: RwLock<CommitInfo>,
     checkpoint_state: RwLock<CheckpointState>,
     syncing: Arc<AtomicBool>,
     auto_vacuum_mode: AtomicU8,
+    /// Mutex for synchronizing database initialization to prevent race conditions
+    init_lock: Arc<Mutex<()>>,
     /// The state of the current allocate page operation.
     allocate_page_state: RwLock<AllocatePageState>,
     /// The state of the current allocate page1 operation.
     allocate_page1_state: RwLock<AllocatePage1State>,
-    /// Cache reserved_space at Pager init and reuse for subsequent
+    /// Cache page_size and reserved_space at Pager init and reuse for subsequent
     /// `usable_space` calls. TODO: Invalidate reserved_space when we add the functionality
     /// to change it.
+    pub(crate) page_size: AtomicU32,
     reserved_space: AtomicU16,
     /// Schema cookie cache.
     ///
@@ -1847,27 +1634,76 @@ pub struct Pager {
     /// Maximum number of pages allowed in the database. Default is 1073741823 (SQLite default).
     max_page_count: AtomicU32,
     header_ref_state: RwLock<HeaderRefState>,
-    /// The states of the ptrmap and B-tree steps of autovacuum. None until
-    /// the first of these steps, because only a database with autovacuum
-    /// runs them. A missing state is the state `Start`.
     #[cfg(feature = "autovacuum")]
-    vacuum_state: RwLock<Option<Box<VacuumState>>>,
+    vacuum_state: RwLock<VacuumState>,
     pub(crate) io_ctx: RwLock<IOContext>,
-    encryption_verified: AtomicBool,
     /// encryption is an opt-in feature. we will enable it only if the flag is passed
     enable_encryption: AtomicBool,
-    /// Whether this pager holds an ephemeral table or index, whose file no
-    /// other pager reads.
-    ephemeral: AtomicBool,
-    shared: Arc<SharedPagerState>,
+    /// In Memory Page 1 for Empty Dbs
+    init_page_1: Arc<ArcSwapOption<Page>>,
     /// Sync type for durability. FullFsync uses F_FULLFSYNC on macOS (PRAGMA fullfsync).
     /// Only stored on Apple platforms; on others, always returns Fsync.
     #[cfg(target_vendor = "apple")]
     sync_type: AtomicFileSyncType,
-    /// The b-tree cursors that are open on this pager, and the allocations
-    /// that closed cursors leave for later cursors.
-    cursors: CursorRegistry,
+    /// Live BTreeCursors on this pager, bucketed by btree root page.
+    /// Counterpart of SQLite's BtShared.pCursor list; bucketing per root
+    /// supplies the BTCF_Multiple fast path (btree.c:9348).
+    pub(crate) cursor_registry: Mutex<rustc_hash::FxHashMap<i64, Vec<RegisteredCursor>>>,
+    /// Record buffers retired by closed cursors, kept for the next cursor so
+    /// each statement execution does not allocate and free a page-sized
+    /// buffer per cursor.
+    record_pool: Mutex<Vec<crate::types::RecordBuf>>,
+    /// Heap allocations of closed b-tree cursors, kept for the next cursor so
+    /// each statement execution does not allocate and free one per cursor.
+    /// The boxes are the point: each one is a cursor-sized allocation.
+    #[allow(clippy::vec_box)]
+    cursor_allocations: Mutex<Vec<Box<std::mem::MaybeUninit<crate::storage::btree::BTreeCursor>>>>,
 }
+
+/// Retired record buffers kept per pager. Each holds a page-sized allocation.
+const RECORD_POOL_SIZE: usize = 8;
+
+/// Retired cursor allocations kept per pager.
+const CURSOR_POOL_SIZE: usize = 8;
+
+/// Raw fat pointer to a registered cursor.
+///
+/// # Safety
+/// Dereferencing requires that no other reference to the referent cursor
+/// is live at the same time. The registry Mutex serializes registry
+/// mutation but not access to the cursors themselves; that exclusion comes
+/// from the execution model — a Connection runs one statement at a time,
+/// and a statement's cursors are touched only by its executor thread.
+///
+/// Identity compares the data half of the pointer only: codegen may emit
+/// multiple vtable pointers for the same trait/type pair across
+/// translation units, so vtable comparison can spuriously fail.
+#[derive(Clone, Copy)]
+pub(crate) struct RegisteredCursor(std::ptr::NonNull<dyn crate::storage::btree::CursorTrait>);
+
+impl RegisteredCursor {
+    pub(crate) fn for_cursor(cursor: &dyn crate::storage::btree::CursorTrait) -> Self {
+        Self(std::ptr::NonNull::from(cursor))
+    }
+
+    /// # Safety
+    /// See the type-level doc.
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn as_mut(&self) -> &mut dyn crate::storage::btree::CursorTrait {
+        unsafe { self.0.as_ptr().as_mut().unwrap() }
+    }
+}
+
+impl PartialEq for RegisteredCursor {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_ptr() as *const () == other.0.as_ptr() as *const ()
+    }
+}
+
+impl Eq for RegisteredCursor {}
+
+unsafe impl Send for RegisteredCursor {}
+unsafe impl Sync for RegisteredCursor {}
 
 assert_send_sync!(Pager);
 
@@ -1886,7 +1722,7 @@ struct PendingRead {
 /// Test-only deterministic spill-yield injector for `Pager::read_page`. When
 /// armed, the next matching call (after `skip` ignored matches) returns
 /// `IO(yield)` once, then disarms itself.
-#[cfg(any(test, feature = "test_helper"))]
+#[cfg(test)]
 struct SpillYieldHook {
     /// `-1` = disarmed; otherwise the `page_idx` to fire on.
     target: std::sync::atomic::AtomicI64,
@@ -1894,7 +1730,7 @@ struct SpillYieldHook {
     skip: std::sync::atomic::AtomicUsize,
 }
 
-#[cfg(any(test, feature = "test_helper"))]
+#[cfg(test)]
 impl SpillYieldHook {
     const fn new() -> Self {
         Self {
@@ -1928,23 +1764,12 @@ impl SpillYieldHook {
 }
 
 #[cfg(feature = "autovacuum")]
-struct VacuumState {
+pub struct VacuumState {
     /// State machine for [Pager::ptrmap_get]
     ptrmap_get_state: PtrMapGetState,
     /// State machine for [Pager::ptrmap_put]
     ptrmap_put_state: PtrMapPutState,
     btree_create_vacuum_full_state: BtreeCreateVacuumFullState,
-}
-
-#[cfg(feature = "autovacuum")]
-impl Default for VacuumState {
-    fn default() -> Self {
-        Self {
-            ptrmap_get_state: PtrMapGetState::Start,
-            ptrmap_put_state: PtrMapPutState::Start,
-            btree_create_vacuum_full_state: BtreeCreateVacuumFullState::Start,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -2036,7 +1861,7 @@ enum CacheFlushStep {
 }
 
 #[derive(Default)]
-enum CacheFlushState {
+pub enum CacheFlushState {
     #[default]
     Init,
     WalPrepareStart {
@@ -2047,11 +1872,9 @@ enum CacheFlushState {
         dirty_ids: Vec<usize>,
         completion: Completion,
     },
-    /// The collection state is boxed, because each connection keeps a
-    /// `CacheFlushState` and few connections flush their cache.
-    Collecting(Box<CollectingState>),
+    Collecting(CollectingState),
     WaitingForRead {
-        state: Box<CollectingState>,
+        state: CollectingState,
         page_id: usize,
         page: PageRef,
         completion: Completion,
@@ -2060,9 +1883,9 @@ enum CacheFlushState {
 
 #[derive(Default)]
 pub struct CollectingState {
-    dirty_ids: Vec<usize>,
-    current_idx: usize,
-    collected_pages: Vec<PageRef>,
+    pub dirty_ids: Vec<usize>,
+    pub current_idx: usize,
+    pub collected_pages: Vec<PageRef>,
     pub completions: Vec<Completion>,
 }
 
@@ -2073,9 +1896,10 @@ impl Pager {
         io: Arc<dyn crate::io::IO>,
         page_cache: PageCache,
         buffer_pool: Arc<BufferPool>,
-        shared: Arc<SharedPagerState>,
+        init_lock: Arc<Mutex<()>>,
+        init_page_1: Arc<ArcSwapOption<Page>>,
     ) -> Result<Self> {
-        let allocate_page1_state = if shared.init_page_1.load().is_some() {
+        let allocate_page1_state = if init_page_1.load().is_some() {
             RwLock::new(AllocatePage1State::Start)
         } else {
             RwLock::new(AllocatePage1State::Done)
@@ -2085,12 +1909,11 @@ impl Pager {
             wal,
             page_cache: Arc::new(RwLock::new(page_cache)),
             io,
-            pending_reads: RwLock::new(rustc_hash::FxHashMap::default()),
+            pending_reads: RwLock::new(HashMap::new()),
             has_pending_reads: AtomicBool::new(false),
-            #[cfg(any(test, feature = "test_helper"))]
+            #[cfg(test)]
             spill_yield: SpillYieldHook::new(),
-            dirty_pages: RwLock::new(RoaringBitmap::new()),
-            pages_dirtied_count: AtomicU64::new(0),
+            dirty_pages: Arc::new(RwLock::new(RoaringBitmap::new())),
             subjournal: RwLock::new(None),
             savepoints: Arc::new(RwLock::new(Vec::new())),
             commit_info: RwLock::new(CommitInfo {
@@ -2107,7 +1930,9 @@ impl Pager {
             checkpoint_state: RwLock::new(CheckpointState::default()),
             buffer_pool,
             auto_vacuum_mode: AtomicU8::new(AutoVacuumMode::None.into()),
+            init_lock,
             allocate_page1_state,
+            page_size: AtomicU32::new(0), // 0 means not set
             reserved_space: AtomicU16::new(RESERVED_SPACE_NOT_SET),
             schema_cookie: AtomicU64::new(Self::SCHEMA_COOKIE_NOT_SET),
             free_page_state: RwLock::new(FreePageState::Start),
@@ -2117,29 +1942,139 @@ impl Pager {
             max_page_count: AtomicU32::new(DEFAULT_MAX_PAGE_COUNT),
             header_ref_state: RwLock::new(HeaderRefState::Start),
             #[cfg(feature = "autovacuum")]
-            vacuum_state: RwLock::new(None),
+            vacuum_state: RwLock::new(VacuumState {
+                ptrmap_get_state: PtrMapGetState::Start,
+                ptrmap_put_state: PtrMapPutState::Start,
+                btree_create_vacuum_full_state: BtreeCreateVacuumFullState::Start,
+            }),
             io_ctx: RwLock::new(IOContext::default()),
-            encryption_verified: AtomicBool::new(false),
             enable_encryption: AtomicBool::new(false),
-            ephemeral: AtomicBool::new(false),
-            shared,
+            init_page_1,
             #[cfg(target_vendor = "apple")]
             sync_type: AtomicFileSyncType::new(FileSyncType::Fsync),
-            cursors: CursorRegistry::new(),
+            cursor_registry: Mutex::new(rustc_hash::FxHashMap::default()),
+            record_pool: Mutex::new(Vec::new()),
+            cursor_allocations: Mutex::new(Vec::new()),
         })
     }
 
-    /// The b-tree cursors that are open on this pager, and the allocations
-    /// that closed cursors leave for later cursors.
-    pub(crate) fn cursors(&self) -> &CursorRegistry {
-        &self.cursors
+    /// An allocation retired by an earlier b-tree cursor on this pager, if any.
+    pub(crate) fn take_cursor_allocation(
+        &self,
+    ) -> Option<Box<std::mem::MaybeUninit<crate::storage::btree::BTreeCursor>>> {
+        self.cursor_allocations.lock().pop()
     }
 
-    /// Capacities of the record buffers that later cursors on this pager can
-    /// reuse.
-    #[cfg(feature = "test_helper")]
-    pub fn record_pool_capacities(&self) -> Vec<usize> {
-        self.cursors.record_pool_capacities()
+    /// Keep the allocation of a closed b-tree cursor for the next cursor on
+    /// this pager. Extra allocations beyond the pool size are freed.
+    pub(crate) fn recycle_cursor_allocation(
+        &self,
+        allocation: Box<std::mem::MaybeUninit<crate::storage::btree::BTreeCursor>>,
+    ) {
+        let mut pool = self.cursor_allocations.lock();
+        if pool.len() < CURSOR_POOL_SIZE {
+            pool.push(allocation);
+        }
+    }
+
+    /// A record buffer retired by an earlier cursor on this pager, if any.
+    pub(crate) fn take_record_buf(&self) -> Option<crate::types::RecordBuf> {
+        self.record_pool.lock().pop()
+    }
+
+    /// Keep a retired record buffer for the next cursor on this pager. Extra
+    /// buffers beyond the pool size are freed.
+    pub(crate) fn recycle_record_buf(&self, buf: crate::types::RecordBuf) {
+        let mut pool = self.record_pool.lock();
+        if pool.len() < RECORD_POOL_SIZE {
+            pool.push(buf);
+        }
+    }
+
+    /// Add a cursor to the registry. Called from Cursor::new_btree once the
+    /// cursor lives in its final heap location; BTreeCursor::drop unregisters.
+    pub(crate) fn register_cursor(&self, cursor: &dyn crate::storage::btree::CursorTrait) {
+        let root = cursor.root_page();
+        let mut registry = self.cursor_registry.lock();
+        let bucket = registry.entry(root).or_default();
+        bucket.push(RegisteredCursor::for_cursor(cursor));
+        // Set BTCF_Multiple on every cursor in the bucket. Idempotent for
+        // existing peers; we don't bother branching on the 1→2 transition.
+        if bucket.len() >= 2 {
+            for &peer in bucket.iter() {
+                // SAFETY: see RegisteredCursor's invariant.
+                unsafe { peer.as_mut().set_has_peers_for_external_writes(true) };
+            }
+        }
+    }
+
+    pub(crate) fn unregister_cursor(&self, cursor: &dyn crate::storage::btree::CursorTrait) {
+        let target = RegisteredCursor::for_cursor(cursor);
+        let root = cursor.root_page();
+        let mut registry = self.cursor_registry.lock();
+        if let Some(bucket) = registry.get_mut(&root) {
+            if let Some(idx) = bucket.iter().position(|c| *c == target) {
+                bucket.swap_remove(idx);
+            }
+            // 2→1: clear BTCF_Multiple on the survivor.
+            if bucket.len() == 1 {
+                let surviving = bucket[0];
+                // SAFETY: see RegisteredCursor's invariant.
+                unsafe { surviving.as_mut().set_has_peers_for_external_writes(false) };
+            }
+            // An empty bucket stays in the map with its capacity: the next
+            // cursor on this root reuses it instead of inserting a new map
+            // entry and growing a new Vec. Roots are few and bounded by the
+            // schema of the pager, so the map does not grow without limit.
+        }
+    }
+
+    /// Snapshot all peers of `except` on the same btree root. Snapshotting
+    /// under the lock lets the caller iterate (and yield IO) without
+    /// blocking concurrent cursor open/close on the registry.
+    pub(crate) fn snapshot_peers_for_root(
+        &self,
+        except: &dyn crate::storage::btree::CursorTrait,
+    ) -> smallvec::SmallVec<[RegisteredCursor; 4]> {
+        let except_handle = RegisteredCursor::for_cursor(except);
+        let except_root = except.root_page();
+        let registry = self.cursor_registry.lock();
+        let Some(bucket) = registry.get(&except_root) else {
+            return smallvec::SmallVec::new();
+        };
+        if bucket.len() <= 1 {
+            return smallvec::SmallVec::new();
+        }
+        bucket
+            .iter()
+            .copied()
+            .filter(|c| *c != except_handle)
+            .collect()
+    }
+
+    /// Invalidate every cursor's page stack. Called from rollback — pinned
+    /// pages may now hold pre-rollback bytes (cf. saveAllCursors in
+    /// sqlite3BtreeRollback, btree.c:4485).
+    pub(crate) fn invalidate_all_cursors(&self) {
+        let snapshot: smallvec::SmallVec<[RegisteredCursor; 8]> = {
+            let registry = self.cursor_registry.lock();
+            registry.values().flat_map(|b| b.iter().copied()).collect()
+        };
+        for peer in snapshot {
+            // SAFETY: see RegisteredCursor's invariant.
+            unsafe { peer.as_mut().invalidate_btree_cache() };
+        }
+    }
+
+    /// Invalidate the page stacks of every peer on `except`'s btree. Used
+    /// by clear_btree / btree_destroy where every page is freed; saving
+    /// positions would just stash keys that no longer exist.
+    pub(crate) fn invalidate_peer_cursors(&self, except: &dyn crate::storage::btree::CursorTrait) {
+        let peers = self.snapshot_peers_for_root(except);
+        for peer in peers {
+            // SAFETY: see RegisteredCursor's invariant.
+            unsafe { peer.as_mut().invalidate_btree_cache() };
+        }
     }
 
     /// Get the sync type setting.
@@ -2170,6 +2105,10 @@ impl Pager {
         // No-op: FullFsync only has effect on Apple platforms
     }
 
+    pub fn init_page_1(&self) -> Arc<ArcSwapOption<Page>> {
+        self.init_page_1.clone()
+    }
+
     /// Read page 1 (the database header page) using the header_ref_state state machine.
     /// Used by HeaderRef and HeaderRefMut to avoid duplicating the page-loading logic.
     fn read_header_page(&self) -> IOResultOr<PageRef> {
@@ -2179,7 +2118,7 @@ impl Pager {
             match state {
                 HeaderRefState::Start => {
                     // If db is not initialized, return the in-memory page
-                    if let Some(page1) = self.shared.initial_page_1() {
+                    if let Some(page1) = self.init_page_1.load_full() {
                         return Ok(IOResult::Done(page1));
                     }
 
@@ -2216,11 +2155,11 @@ impl Pager {
     }
 
     /// Set whether cache spilling is enabled.
-    pub(crate) fn set_spill_enabled(&self, enabled: bool) {
+    pub fn set_spill_enabled(&self, enabled: bool) {
         self.page_cache.write().set_spill_enabled(enabled);
     }
     /// Get whether cache spilling is enabled.
-    pub(crate) fn get_spill_enabled(&self) -> bool {
+    pub fn get_spill_enabled(&self) -> bool {
         self.page_cache.read().is_spill_enabled()
     }
 
@@ -2229,7 +2168,7 @@ impl Pager {
     /// current savepoint. If the savepoint is rolled back, the pages can be restored from the subjournal.
     ///
     /// Currently uses MemoryIO, but should eventually be backed by temporary on-disk files.
-    pub(crate) fn open_subjournal(&self) -> Result<()> {
+    pub fn open_subjournal(&self) -> Result<()> {
         if self.subjournal.read().is_some() {
             return Ok(());
         }
@@ -2248,7 +2187,7 @@ impl Pager {
     ///
     /// A buffer of length page_size + 4 bytes is allocated and the page id
     /// is written to the beginning of the buffer. The rest of the buffer is filled with the page contents.
-    fn subjournal_page_if_required(&self, page: &Page) -> Result<()> {
+    pub fn subjournal_page_if_required(&self, page: &Page) -> Result<()> {
         if self.subjournal.read().is_none() {
             return Ok(());
         }
@@ -2271,24 +2210,21 @@ impl Pager {
             cur_savepoint.write_offset.load(Ordering::SeqCst)
         };
         let page_id = page.get().id();
-        let page_size = self.shared.page_size.load(Ordering::SeqCst) as usize;
+        let page_size = self.page_size.load(Ordering::SeqCst) as usize;
         let buffer = {
             let page_id = page.get().id() as u32;
             let contents = page.get_contents();
+            let buffer = self.buffer_pool.allocate(page_size + 4);
             let contents_buffer = contents.as_ptr();
             turso_assert!(
                 contents_buffer.len() == page_size,
                 "contents buffer length should be equal to page size"
             );
 
-            // The record is larger than a slot of the buffer pool, so
-            // `BufferPool::allocate` gave a heap buffer of zeros, and the two
-            // copies then wrote over all of it. The record is built from the
-            // copies instead.
-            let mut record = Vec::with_capacity(page_size + 4);
-            record.extend_from_slice(&page_id.to_be_bytes());
-            record.extend_from_slice(contents_buffer);
-            Arc::new(Buffer::new(record))
+            buffer.as_mut_slice()[0..4].copy_from_slice(&page_id.to_be_bytes());
+            buffer.as_mut_slice()[4..4 + page_size].copy_from_slice(contents_buffer);
+
+            Arc::new(buffer)
         };
 
         let savepoints = self.savepoints.clone();
@@ -2315,7 +2251,7 @@ impl Pager {
                     .fetch_add(page_size as u64 + 4, Ordering::SeqCst);
             })
         };
-        let c = Completion::new_write_boxed(write_complete);
+        let c = Completion::new_write(write_complete);
 
         let subjournal = self.subjournal.read();
         let subjournal = subjournal.as_ref().unwrap();
@@ -2327,7 +2263,7 @@ impl Pager {
 
     /// try to "acquire" ownership on the subjournal of the connection-scoped pager
     /// if another statement owns the subjournal - return Busy error and let the caller retry attempt later
-    pub(crate) fn try_use_subjournal(&self) -> Result<()> {
+    pub fn try_use_subjournal(&self) -> Result<()> {
         let subjournal = self.subjournal.read();
         let subjournal = subjournal.as_ref().expect("subjournal must be opened");
         subjournal.try_use()
@@ -2335,7 +2271,7 @@ impl Pager {
 
     /// release ownership of the subjournal
     /// caller must guarantee that [Self::stop_use_subjournal] is called only after successful call to the [Self::try_use_subjournal]
-    pub(crate) fn stop_use_subjournal(&self) {
+    pub fn stop_use_subjournal(&self) {
         let subjournal = self.subjournal.read();
         let subjournal = subjournal.as_ref().expect("subjournal must be opened");
         subjournal.stop_use()
@@ -2350,16 +2286,12 @@ impl Pager {
         subjournal.in_use()
     }
 
-    pub(crate) fn open_savepoint(&self, db_size: u32) -> Result<()> {
-        self.open_savepoint_with_kind(
-            SavepointKind::Statement,
-            db_size,
-            DeferredFkViolations::default(),
-        )
+    pub fn open_savepoint(&self, db_size: u32) -> Result<()> {
+        self.open_savepoint_with_kind(SavepointKind::Statement, db_size, 0)
     }
 
     /// Release i.e. commit the current savepoint. This basically just means removing it.
-    pub(crate) fn release_savepoint(&self) -> Result<()> {
+    pub fn release_savepoint(&self) -> Result<()> {
         let mut savepoints = self.savepoints.write();
         if !matches!(
             savepoints.last().map(|savepoint| &savepoint.kind),
@@ -2385,12 +2317,12 @@ impl Pager {
     ///
     /// If `starts_transaction` is true, releasing this savepoint at the root depth commits the
     /// transaction.
-    pub(crate) fn open_named_savepoint(
+    pub fn open_named_savepoint(
         &self,
         name: String,
         db_size: u32,
         starts_transaction: bool,
-        deferred_fk_violations: DeferredFkViolations,
+        deferred_fk_violations: isize,
     ) -> Result<()> {
         self.open_savepoint_with_kind(
             SavepointKind::Named {
@@ -2403,7 +2335,7 @@ impl Pager {
     }
 
     /// Releases the newest matching named savepoint and all nested savepoints opened after it.
-    pub(crate) fn release_named_savepoint(&self, name: &str) -> Result<SavepointResult> {
+    pub fn release_named_savepoint(&self, name: &str) -> Result<SavepointResult> {
         let mut savepoints = self.savepoints.write();
         let Some(target_idx) = savepoints.iter().rposition(|savepoint| {
             matches!(
@@ -2455,7 +2387,7 @@ impl Pager {
         Ok(result)
     }
 
-    pub(crate) fn clear_savepoints(&self) -> Result<()> {
+    pub fn clear_savepoints(&self) -> Result<()> {
         *self.savepoints.write() = Vec::new();
         let subjournal = self.subjournal.read();
         let Some(subjournal) = subjournal.as_ref() else {
@@ -2468,7 +2400,7 @@ impl Pager {
 
     /// Rollback to the newest savepoint. This basically just means reading the subjournal from the start offset
     /// of the savepoint to the end of the subjournal and restoring the page images to the page cache.
-    pub(crate) fn rollback_to_newest_savepoint(&self) -> Result<bool> {
+    pub fn rollback_to_newest_savepoint(&self) -> Result<bool> {
         let mut savepoints = self.savepoints.write();
         if !matches!(
             savepoints.last().map(|savepoint| &savepoint.kind),
@@ -2492,10 +2424,7 @@ impl Pager {
     /// Rollback to the newest matching named savepoint while keeping the named savepoint active.
     ///
     /// Returns deferred FK counter snapshot for the rolled-back savepoint.
-    pub(crate) fn rollback_to_named_savepoint(
-        &self,
-        name: &str,
-    ) -> Result<Option<DeferredFkViolations>> {
+    pub fn rollback_to_named_savepoint(&self, name: &str) -> Result<Option<isize>> {
         let target = {
             let savepoints = self.savepoints.read();
             let Some(target_idx) = savepoints.iter().rposition(|savepoint| {
@@ -2537,7 +2466,7 @@ impl Pager {
         &self,
         kind: SavepointKind,
         db_size: u32,
-        deferred_fk_violations: DeferredFkViolations,
+        deferred_fk_violations: isize,
     ) -> Result<()> {
         let subjournal_offset = self
             .savepoints
@@ -2579,26 +2508,6 @@ impl Pager {
         verify = "neural",
         id = "savepoint_rollback_shape_and_bytes_consistent"
     )]
-    // The `ensures` checks only pages tagged in the current checkpoint epoch,
-    // which is part of the current WAL generation. A WAL restart does not
-    // clear the cache, so a page can keep a tag of an older epoch with a
-    // frame number above the new savepoint position. Such a page holds
-    // committed data. A checkpoint also starts a new epoch, so the `ensures`
-    // also skips pages tagged before a checkpoint that another connection ran
-    // during this transaction.
-    #[spec(
-        requires: [self.no_wal_spill_write_in_flight()],
-        ensures: |out| out.is_err() || match (&self.wal, savepoint.wal_pos) {
-            (Some(wal), Some(wal_pos)) => {
-                let epoch = wal.checkpoint_epoch() & EPOCH_MAX;
-                self.page_cache
-                    .read()
-                    .clean_pages_after_wal_frame(wal_pos.max_frame)
-                    .all(|(_, page)| page.wal_tag_pair().1 != epoch)
-            }
-            _ => true,
-        },
-    )]
     fn rollback_to_snapshot(
         &self,
         savepoint: &SavepointSnapshot,
@@ -2616,7 +2525,7 @@ impl Pager {
 
         let mut rollback_bitset = RoaringBitmap::new();
         let mut current_offset = journal_start_offset;
-        let page_size = self.shared.page_size.load(Ordering::SeqCst) as u64;
+        let page_size = self.page_size.load(Ordering::SeqCst) as u64;
         let mut dirty_pages = self.dirty_pages.write();
 
         while current_offset < journal_end_offset {
@@ -2661,68 +2570,42 @@ impl Pager {
             "memory IO should complete immediately"
         );
 
-        // saveAllCursors at sqlite3BtreeSavepoint (btree.c:4580).
-        self.cursors.invalidate_all();
-
         // Discard all dirty pages allocated after the savepoint. These pages
         // are never subjournaled (see subjournal_page_if_required), so the loop
         // above won't encounter them. We must clean them from dirty_pages before
         // truncating the cache, or phantom dirty entries survive into commit.
         {
             let mut cache = self.page_cache.write();
-            if let Some(max) = dirty_pages.max().filter(|&max| max > db_size) {
-                // End the range at `max`: with an open end, roaring reads a
-                // bitmap container to its last word.
-                let beyond = (db_size + 1)..=max;
-                for page_id in dirty_pages.range(beyond.clone()) {
-                    if let Some(page) = cache.get(&PageCacheKey::new(page_id as usize))? {
-                        page.clear_dirty();
-                        page.try_unpin();
-                    }
+            for page_id in dirty_pages.iter().filter(|&id| id > db_size) {
+                if let Some(page) = cache.get(&PageCacheKey::new(page_id as usize))? {
+                    page.clear_dirty();
+                    page.try_unpin();
                 }
-                dirty_pages.remove_range(beyond);
             }
+            dirty_pages.remove_range((db_size + 1)..);
             cache.truncate(db_size as usize)?;
         }
 
         // No WAL position: the transaction never upgraded to a write
         // transaction, so there are no frames to rewind.
         if let (Some(wal), Some(wal_pos)) = (&self.wal, savepoint.wal_pos) {
-            let max_frame_before = wal.get_max_frame();
-            // Call `rollback` even when the WAL did not grow, because it
-            // asserts that the savepoint position is from the current WAL
-            // generation. Without that check, a savepoint left over from an
-            // older generation restores stale pages that a later commit writes.
             wal.rollback(Some(RollbackTo {
                 frame: wal_pos.max_frame,
                 checksum: wal_pos.checksum,
                 checkpoint_seq: wal_pos.checkpoint_seq,
             }));
-            turso_assert!(
-                max_frame_before >= wal_pos.max_frame,
-                "WAL max_frame regressed behind active savepoint position",
-                {
-                    "max_frame_before": max_frame_before,
-                    "savepoint_max_frame": wal_pos.max_frame
-                }
-            );
-            // If the WAL did not grow past the savepoint position, no clean
-            // cached page holds a frame of this WAL generation above it: an
-            // append moves `max_frame` forward before it returns, no spill
-            // write is in flight, and a rewind already removed the pages that
-            // hold frames above its target. A page that holds a frame of an
-            // older generation has committed data, so it can stay.
-            if max_frame_before > wal_pos.max_frame {
-                self.page_cache
-                    .write()
-                    .delete_clean_pages_after_wal_frame(wal_pos.max_frame)
-                    .map_err(|e| {
-                        LimboError::InternalError(format!(
-                            "failed to invalidate rolled-back WAL pages: {e:?}"
-                        ))
-                    })?;
-            }
+            self.page_cache
+                .write()
+                .delete_clean_pages_after_wal_frame(wal_pos.max_frame)
+                .map_err(|e| {
+                    LimboError::InternalError(format!(
+                        "failed to invalidate rolled-back WAL pages: {e:?}"
+                    ))
+                })?;
         }
+
+        // saveAllCursors at sqlite3BtreeSavepoint (btree.c:4580).
+        self.invalidate_all_cursors();
 
         Ok(())
     }
@@ -2734,7 +2617,7 @@ impl Pager {
 
     #[cfg(feature = "test_helper")]
     /// Used in testing to allow for pending byte pages in smaller dbs
-    pub(crate) fn set_pending_byte(val: u32) {
+    pub fn set_pending_byte(val: u32) {
         PENDING_BYTE.store(val, Ordering::Relaxed);
     }
 
@@ -2743,24 +2626,24 @@ impl Pager {
         PENDING_BYTE
     }
 
-    /// From SQLITE: <https://github.com/sqlite/sqlite/blob/7e38287da43ea3b661da3d8c1f431aa907d648c9/src/btreeInt.h#L608> \
-    /// The database page the `PENDING_BYTE` occupies. This page is never used.
-    pub(crate) fn pending_byte_page_id(&self) -> Option<u32> {
+    /// From SQLITE: https://github.com/sqlite/sqlite/blob/7e38287da43ea3b661da3d8c1f431aa907d648c9/src/btreeInt.h#L608 \
+    /// The database page the [PENDING_BYTE] occupies. This page is never used.
+    pub fn pending_byte_page_id(&self) -> Option<u32> {
         // PENDING_BYTE_PAGE(pBt)  ((Pgno)((PENDING_BYTE/((pBt)->pageSize))+1))
-        let page_size = self.shared.page_size.load(Ordering::SeqCst);
+        let page_size = self.page_size.load(Ordering::SeqCst);
         Self::get_pending_byte()
             .checked_div(page_size)
             .map(|val| val + 1)
     }
 
     /// Get the maximum page count for this database
-    pub(crate) fn get_max_page_count(&self) -> u32 {
+    pub fn get_max_page_count(&self) -> u32 {
         self.max_page_count.load(Ordering::SeqCst)
     }
 
     /// Set the maximum page count for this database
     /// Returns the new maximum page count (may be clamped to current database size)
-    pub(crate) fn set_max_page_count(&self, new_max: u32) -> IOResultOr<u32> {
+    pub fn set_max_page_count(&self, new_max: u32) -> IOResultOr<u32> {
         // Get current database size
         let current_page_count =
             return_if_io!(self.with_header(|header| header.database_size.get()));
@@ -2771,21 +2654,21 @@ impl Pager {
         Ok(IOResult::Done(clamped_max))
     }
 
-    pub(crate) fn set_wal(&mut self, wal: Arc<dyn Wal>) {
+    pub fn set_wal(&mut self, wal: Arc<dyn Wal>) {
         wal.set_io_context(self.io_ctx.read().clone());
         self.wal = Some(wal);
     }
 
-    pub(crate) fn get_auto_vacuum_mode(&self) -> AutoVacuumMode {
+    pub fn get_auto_vacuum_mode(&self) -> AutoVacuumMode {
         self.auto_vacuum_mode.load(Ordering::SeqCst).into()
     }
 
-    pub(crate) fn set_auto_vacuum_mode(&self, mode: AutoVacuumMode) {
+    pub fn set_auto_vacuum_mode(&self, mode: AutoVacuumMode) {
         self.auto_vacuum_mode.store(mode.into(), Ordering::SeqCst);
     }
 
     /// Persist the auto-vacuum mode to page 1 and keep the pager cache in sync.
-    pub(crate) fn persist_auto_vacuum_mode(&self, mode: AutoVacuumMode) -> Result<()> {
+    pub fn persist_auto_vacuum_mode(&self, mode: AutoVacuumMode) -> Result<()> {
         let (largest_root_page, incremental_vacuum_enabled) = auto_vacuum_header_fields(mode);
 
         if self.db_initialized() {
@@ -2818,13 +2701,10 @@ impl Pager {
     #[cfg(feature = "autovacuum")]
     pub fn ptrmap_get(&self, target_page_num: u32) -> IOResultOr<Option<PtrmapEntry>> {
         loop {
-            let ptrmap_get_state = self
-                .vacuum_state
-                .read()
-                .as_ref()
-                .map_or(PtrMapGetState::Start, |state| {
-                    state.ptrmap_get_state.clone()
-                });
+            let ptrmap_get_state = {
+                let vacuum_state = self.vacuum_state.read();
+                vacuum_state.ptrmap_get_state.clone()
+            };
             match ptrmap_get_state {
                 PtrMapGetState::Start => {
                     tracing::trace!("ptrmap_get(page_idx = {})", target_page_num);
@@ -2853,10 +2733,7 @@ impl Pager {
                     // `return_if_io!` keeps `ptrmap_get_state` at `Start` on
                     // spill so re-entry resumes via pending-read tracking.
                     let (ptrmap_page, c) = return_if_io!(self.read_page(ptrmap_pg_no as i64));
-                    self.vacuum_state
-                        .write()
-                        .get_or_insert_with(Box::default)
-                        .ptrmap_get_state = PtrMapGetState::Deserialize {
+                    self.vacuum_state.write().ptrmap_get_state = PtrMapGetState::Deserialize {
                         ptrmap_page,
                         offset_in_ptrmap_page,
                     };
@@ -2896,10 +2773,7 @@ impl Pager {
 
                     let entry_slice = &ptrmap_page_data_slice
                         [offset_in_ptrmap_page..offset_in_ptrmap_page + PTRMAP_ENTRY_SIZE];
-                    self.vacuum_state
-                        .write()
-                        .get_or_insert_with(Box::default)
-                        .ptrmap_get_state = PtrMapGetState::Start;
+                    self.vacuum_state.write().ptrmap_get_state = PtrMapGetState::Start;
                     break match PtrmapEntry::deserialize(entry_slice) {
                         Some(entry) => Ok(IOResult::Done(Some(entry))),
                         None => Err(LimboError::Corrupt(format!(
@@ -2915,7 +2789,7 @@ impl Pager {
     /// `db_page_no_to_update` (1-indexed) is the page whose entry is to be set.
     /// `entry_type` and `parent_page_no` define the new entry.
     #[cfg(feature = "autovacuum")]
-    fn ptrmap_put(
+    pub fn ptrmap_put(
         &self,
         db_page_no_to_update: u32,
         entry_type: PtrmapType,
@@ -2928,13 +2802,10 @@ impl Pager {
             parent_page_no
         );
         loop {
-            let ptrmap_put_state = self
-                .vacuum_state
-                .read()
-                .as_ref()
-                .map_or(PtrMapPutState::Start, |state| {
-                    state.ptrmap_put_state.clone()
-                });
+            let ptrmap_put_state = {
+                let vacuum_state = self.vacuum_state.read();
+                vacuum_state.ptrmap_put_state.clone()
+            };
             match ptrmap_put_state {
                 PtrMapPutState::Start => {
                     let page_size =
@@ -2965,10 +2836,7 @@ impl Pager {
                     // `return_if_io!` keeps `ptrmap_put_state` at `Start` on
                     // spill so re-entry resumes via pending-read tracking.
                     let (ptrmap_page, c) = return_if_io!(self.read_page(ptrmap_pg_no as i64));
-                    self.vacuum_state
-                        .write()
-                        .get_or_insert_with(Box::default)
-                        .ptrmap_put_state = PtrMapPutState::Deserialize {
+                    self.vacuum_state.write().ptrmap_put_state = PtrMapPutState::Deserialize {
                         ptrmap_page,
                         offset_in_ptrmap_page,
                     };
@@ -3010,10 +2878,7 @@ impl Pager {
                         ptrmap_page.get().id() == ptrmap_pg_no,
                         "ptrmap page has unexpected number"
                     );
-                    self.vacuum_state
-                        .write()
-                        .get_or_insert_with(Box::default)
-                        .ptrmap_put_state = PtrMapPutState::Start;
+                    self.vacuum_state.write().ptrmap_put_state = PtrMapPutState::Start;
                     break Ok(IOResult::Done(()));
                 }
             }
@@ -3023,7 +2888,7 @@ impl Pager {
     /// This method is used to allocate a new root page for a btree, both for tables and indexes
     /// FIXME: handle no room in page cache
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub(crate) fn btree_create(&self, flags: &CreateBTreeFlags) -> IOResultOr<u32> {
+    pub fn btree_create(&self, flags: &CreateBTreeFlags) -> IOResultOr<u32> {
         let page_type = match flags {
             _ if flags.is_table() => PageType::TableLeaf,
             _ if flags.is_index() => PageType::IndexLeaf,
@@ -3048,13 +2913,10 @@ impl Pager {
                 }
                 AutoVacuumMode::Full => {
                     loop {
-                        let btree_create_vacuum_full_state = self
-                            .vacuum_state
-                            .read()
-                            .as_ref()
-                            .map_or(BtreeCreateVacuumFullState::Start, |state| {
-                                state.btree_create_vacuum_full_state
-                            });
+                        let btree_create_vacuum_full_state = {
+                            let vacuum_state = self.vacuum_state.read();
+                            vacuum_state.btree_create_vacuum_full_state
+                        };
                         match btree_create_vacuum_full_state {
                             BtreeCreateVacuumFullState::Start => {
                                 let (mut root_page_num, page_size) = return_if_io!(self
@@ -3081,10 +2943,7 @@ impl Pager {
                                     3,
                                     "root page must be >= 3 (number of the first root page)"
                                 );
-                                self.vacuum_state
-                                    .write()
-                                    .get_or_insert_with(Box::default)
-                                    .btree_create_vacuum_full_state =
+                                self.vacuum_state.write().btree_create_vacuum_full_state =
                                     BtreeCreateVacuumFullState::AllocatePage { root_page_num };
                             }
                             BtreeCreateVacuumFullState::AllocatePage { root_page_num } => {
@@ -3115,10 +2974,7 @@ impl Pager {
                                 }
 
                                 //  TODO(Zaid): Update the header metadata to reflect the new root page number
-                                self.vacuum_state
-                                    .write()
-                                    .get_or_insert_with(Box::default)
-                                    .btree_create_vacuum_full_state =
+                                self.vacuum_state.write().btree_create_vacuum_full_state =
                                     BtreeCreateVacuumFullState::PtrMapPut { allocated_page_id };
                             }
                             BtreeCreateVacuumFullState::PtrMapPut { allocated_page_id } => {
@@ -3128,10 +2984,7 @@ impl Pager {
                                     PtrmapType::RootPage,
                                     0,
                                 ));
-                                self.vacuum_state
-                                    .write()
-                                    .get_or_insert_with(Box::default)
-                                    .btree_create_vacuum_full_state =
+                                self.vacuum_state.write().btree_create_vacuum_full_state =
                                     BtreeCreateVacuumFullState::Start;
                                 return Ok(IOResult::Done(allocated_page_id));
                             }
@@ -3150,15 +3003,16 @@ impl Pager {
 
     /// Allocate a new overflow page.
     /// This is done when a cell overflows and new space is needed.
-    ///
-    /// The page can contain bytes from an earlier use of its buffer. The caller
-    /// writes every byte of the page.
     // FIXME: handle no room in page cache
-    pub(super) fn allocate_overflow_page(&self) -> IOResultOr<PageRef> {
-        // The caller writes every byte, so the page is not set to zero first.
-        // A memset of the page costs about as much as the copy of its payload.
-        let page = return_if_io!(self.allocate_page_with(false));
+    pub fn allocate_overflow_page(&self) -> IOResultOr<PageRef> {
+        let page = return_if_io!(self.allocate_page());
         tracing::debug!("Pager::allocate_overflow_page(id={})", page.get().id());
+
+        // setup overflow page
+        let contents = page.get_contents();
+        let buf = contents.as_ptr();
+        buf.fill(0);
+
         Ok(IOResult::Done(page))
     }
 
@@ -3197,7 +3051,7 @@ impl Pager {
                 .io
                 .block(|| self.with_header(|header| header.page_size))
                 .unwrap_or_default();
-            self.set_page_size(size);
+            self.page_size.store(size.get(), Ordering::SeqCst);
             size
         });
 
@@ -3219,28 +3073,13 @@ impl Pager {
         (page_size.get() as usize) - (reserved_space as usize)
     }
 
-    pub(crate) fn db_initialized(&self) -> bool {
-        self.shared.initialized()
+    pub fn db_initialized(&self) -> bool {
+        self.init_page_1.load().is_none()
     }
 
-    pub(crate) fn mark_ephemeral(&self) {
-        self.ephemeral.store(true, Ordering::Relaxed);
-    }
-
-    /// Set the page size of an empty database for all of its pagers. Does nothing once page 1 exists.
+    /// Set the initial page size for the database. Should only be called before the database is initialized
     pub fn set_initial_page_size(&self, size: PageSize) -> Result<()> {
-        if self.encryption_cipher() != CipherMode::None {
-            if self.get_page_size_unchecked() == size {
-                return Ok(());
-            }
-            return Err(LimboError::InvalidArgument(
-                "encrypted database page size is fixed when opening the database".into(),
-            ));
-        }
-        let _lock = self.shared.init_lock.lock();
-        if self.db_initialized() {
-            return Ok(());
-        }
+        turso_assert!(!self.db_initialized());
         if let Some(codec) = self.page_codec_external() {
             let reserved_space = codec.required_reserved_bytes();
             if !size.has_valid_reserved_space(reserved_space) {
@@ -3274,8 +3113,8 @@ impl Pager {
             (size.get() - header.reserved_space as u32) as usize,
         );
 
-        self.shared.set_initial_page_1(Some(page));
-        self.set_page_size(size);
+        self.init_page_1.store(Some(page));
+        self.page_size.store(size.get(), Ordering::SeqCst);
         // Clear dirty pages since this is pre-initialization setup, not a real write transaction.
         // Rebuilding init_page_1 must not leak any stale 4 KiB page-1 image into the first write.
         self.dirty_pages.write().clear();
@@ -3301,10 +3140,7 @@ impl Pager {
     }
 
     /// Set the initial journal version in page 1 before the database is initialized.
-    pub(crate) fn set_initial_journal_version(
-        &self,
-        version: sqlite3_ondisk::Version,
-    ) -> Result<()> {
+    pub fn set_initial_journal_version(&self, version: sqlite3_ondisk::Version) -> Result<()> {
         turso_assert!(!self.db_initialized());
         let raw_version = sqlite3_ondisk::RawVersion::from(version);
         let IOResult::Done(_) = self.with_header_mut(|header| {
@@ -3322,7 +3158,7 @@ impl Pager {
 
     /// Get the current page size. Returns None if not set yet.
     pub fn get_page_size(&self) -> Option<PageSize> {
-        let value = self.shared.page_size.load(Ordering::SeqCst);
+        let value = self.page_size.load(Ordering::SeqCst);
         if value == 0 {
             None
         } else {
@@ -3331,23 +3167,18 @@ impl Pager {
     }
 
     /// Get the current page size, panicking if not set.
-    pub(crate) fn get_page_size_unchecked(&self) -> PageSize {
-        let page_size = self.get_page_size();
-        turso_assert!(
-            page_size.is_some(),
-            "page size must be initialized and valid"
-        );
-        page_size.expect("invalid page size stored")
+    pub fn get_page_size_unchecked(&self) -> PageSize {
+        let value = self.page_size.load(Ordering::SeqCst);
+        turso_assert_ne!(value, 0);
+        PageSize::new(value).expect("invalid page size stored")
     }
 
     pub(crate) fn has_wal(&self) -> bool {
         self.wal.is_some()
     }
 
-    /// The address of the shared WAL state of the pager's WAL file, or None
-    /// when the pager has no WAL file.
-    #[cfg(feature = "test_helper")]
-    pub fn wal_shared_ptr(&self) -> Option<usize> {
+    #[cfg(test)]
+    pub(crate) fn wal_shared_ptr(&self) -> Option<usize> {
         self.wal
             .as_ref()
             .and_then(|wal| wal.as_any().downcast_ref::<crate::storage::wal::WalFile>())
@@ -3355,17 +3186,12 @@ impl Pager {
     }
 
     /// Set the page size. Used internally when page size is determined.
-    fn set_page_size(&self, size: PageSize) {
-        let current = self.shared.page_size.load(Ordering::SeqCst);
-        turso_assert!(
-            self.encryption_cipher() == CipherMode::None || current == 0 || current == size.get(),
-            "encrypted database page size must remain unchanged"
-        );
-        self.shared.page_size.store(size.get(), Ordering::SeqCst);
+    pub fn set_page_size(&self, size: PageSize) {
+        self.page_size.store(size.get(), Ordering::SeqCst);
     }
 
     /// Get the current reserved space. Returns None if not set yet.
-    pub(crate) fn get_reserved_space(&self) -> Option<u8> {
+    pub fn get_reserved_space(&self) -> Option<u8> {
         let value = self.reserved_space.load(Ordering::SeqCst);
         if value == RESERVED_SPACE_NOT_SET {
             None
@@ -3375,11 +3201,7 @@ impl Pager {
     }
 
     /// Set the reserved space. Must fit in u8.
-    fn set_reserved_space(&self, space: u8) {
-        assert!(
-            self.encryption_cipher() == CipherMode::None
-                || space as usize == self.encryption_cipher().metadata_size()
-        );
+    pub fn set_reserved_space(&self, space: u8) {
         self.reserved_space.store(space as u16, Ordering::SeqCst);
     }
 
@@ -3387,7 +3209,7 @@ impl Pager {
     const SCHEMA_COOKIE_NOT_SET: u64 = u64::MAX;
 
     /// Get the cached schema cookie. Returns None if not set yet.
-    pub(crate) fn get_schema_cookie_cached(&self) -> Option<u32> {
+    pub fn get_schema_cookie_cached(&self) -> Option<u32> {
         let value = self.schema_cookie.load(Ordering::SeqCst);
         if value == Self::SCHEMA_COOKIE_NOT_SET {
             None
@@ -3397,12 +3219,12 @@ impl Pager {
     }
 
     /// Set the schema cookie cache.
-    pub(crate) fn set_schema_cookie(&self, cookie: Option<u32>) {
+    pub fn set_schema_cookie(&self, cookie: Option<u32>) {
         let value = cookie.map_or(Self::SCHEMA_COOKIE_NOT_SET, |v| v as u64);
         self.schema_cookie.store(value, Ordering::SeqCst);
     }
 
-    pub(crate) fn get_schema_cookie(&self) -> IOResultOr<u32> {
+    pub fn get_schema_cookie(&self) -> IOResultOr<u32> {
         self.with_header(|header| {
             if self.db_initialized() {
                 self.set_reserved_space(header.reserved_space);
@@ -3423,7 +3245,7 @@ impl Pager {
     /// Lowest WAL frame any active reader is pinned at, or `None` if none / no WAL. Used as the
     /// Passive-checkpoint version-store GC floor (includes readers pinned via `begin_read_tx`
     /// before they publish an MVCC transaction). See `MvStore::rootpage_gc_protected`.
-    pub(crate) fn min_pinned_read_frame(&self) -> Option<u64> {
+    pub fn min_pinned_read_frame(&self) -> Option<u64> {
         self.wal
             .as_ref()
             .and_then(|wal| wal.min_pinned_read_frame())
@@ -3434,16 +3256,6 @@ impl Pager {
     /// once its materialization frame is backfilled here, so every snapshot can read it from the btree.
     pub fn wal_backfill_frame(&self) -> Option<u64> {
         self.wal.as_ref().map(|wal| wal.backfill_frame())
-    }
-
-    /// The write-ahead log of this pager, or `None` if there is no WAL.
-    pub fn wal(&self) -> Option<&Arc<dyn Wal>> {
-        self.wal.as_ref()
-    }
-
-    /// Number of the last frame in the WAL, or `None` if there is no WAL.
-    pub fn wal_max_frame(&self) -> Option<u64> {
-        self.wal.as_ref().map(|wal| wal.get_max_frame_in_wal())
     }
 
     #[inline(always)]
@@ -3463,7 +3275,7 @@ impl Pager {
     }
 
     /// MVCC-only: refresh connection-private WAL change counters without starting a read tx and invalidate cache if needed.
-    pub(crate) fn mvcc_refresh_if_db_changed(&self) {
+    pub fn mvcc_refresh_if_db_changed(&self) {
         let Some(wal) = self.wal.as_ref() else {
             return;
         };
@@ -3476,12 +3288,8 @@ impl Pager {
 
     #[instrument(skip_all, level = Level::DEBUG)]
     pub fn maybe_allocate_page1(&self) -> IOResultOr<()> {
-        turso_assert!(
-            self.is_authenticated(),
-            "page allocation requires an authenticated pager"
-        );
         if !self.db_initialized() {
-            if let Some(_lock) = self.shared.init_lock.try_lock() {
+            if let Some(_lock) = self.init_lock.try_lock() {
                 return Ok(self.allocate_page1()?.map(|_| ()));
             }
             // Give a chance for the allocation to happen elsewhere
@@ -3498,7 +3306,7 @@ impl Pager {
     /// `try_restart_log_before_write`. Callers managing WAL state externally
     /// (sync engine) must not pass `Restart` because rotating the WAL header
     /// behind their back invalidates watermarks they have already published.
-    pub(crate) fn begin_write_tx(&self, allowed_auto_actions: WalAutoActions) -> IOResultOr<()> {
+    pub fn begin_write_tx(&self, allowed_auto_actions: WalAutoActions) -> IOResultOr<()> {
         // TODO(Diego): The only possibly allocate page1 here is because OpenEphemeral needs a write transaction
         // we should have a unique API to begin transactions, something like sqlite3BtreeBeginTrans
         return_if_io!(self.maybe_allocate_page1());
@@ -3539,7 +3347,7 @@ impl Pager {
     ///
     /// VACUUM runs on an existing database, so page 1 must already be allocated
     /// and a WAL must be present.
-    pub(crate) fn begin_vacuum_blocking_tx(&self) -> IOResultOr<()> {
+    pub fn begin_vacuum_blocking_tx(&self) -> IOResultOr<()> {
         if !self.db_initialized() {
             return Err(LimboError::InternalError(
                 "begin_vacuum_blocking_tx can be done on an initialized database (page 1 must already be allocated)".into(),
@@ -3557,12 +3365,12 @@ impl Pager {
     }
 
     /// commit dirty pages from current transaction in WAL mode if this is not nested statement (for nested statements, parent will do the commit)
-    /// if update_transaction_state set to false, then `Connection::transaction_state` left unchanged
-    /// if update_transaction_state set to true, then `Connection::transaction_state` reset to `TransactionState::None` in case when method completes without error
+    /// if update_transaction_state set to false, then [Connection::transaction_state] left unchanged
+    /// if update_transaction_state set to true, then [Connection::transaction_state] reset to [TransactionState::None] in case when method completes without error
     /// `sync_mode` belongs to this pager's database because attached databases
     /// can use a different synchronous mode from the connection's main database.
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub(crate) fn commit_tx(
+    pub fn commit_tx(
         &self,
         connection: &Connection,
         sync_mode: SyncMode,
@@ -3615,7 +3423,6 @@ impl Pager {
                 _ => {
                     return_if_io!(self.commit_wal(
                         connection.wal_auto_actions(),
-                        connection.get_wal_autocheckpoint(),
                         sync_mode,
                         connection.get_data_sync_retry(),
                     ));
@@ -3655,7 +3462,7 @@ impl Pager {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub(crate) fn rollback_tx(&self, connection: &Connection) {
+    pub fn rollback_tx(&self, connection: &Connection) {
         if connection.is_nested_stmt() {
             // Parent statement will handle the transaction rollback.
             return;
@@ -3702,7 +3509,7 @@ impl Pager {
     }
 
     /// End just the write transaction on the WAL, without affecting the read lock.
-    pub(crate) fn end_write_tx(&self) {
+    pub fn end_write_tx(&self) {
         let Some(wal) = self.wal.as_ref() else {
             return;
         };
@@ -3726,7 +3533,7 @@ impl Pager {
 
     /// Rollback and clean up an attached database pager's transaction.
     /// Unlike rollback_tx, this doesn't modify connection-level state.
-    pub(crate) fn rollback_attached(&self) {
+    pub fn rollback_attached(&self) {
         let Some(wal) = self.wal.as_ref() else {
             return;
         };
@@ -3734,10 +3541,12 @@ impl Pager {
         if is_write {
             self.clear_savepoints()
                 .expect("clear_savepoints should not fail for attached DB");
-            wal.rollback(None);
-            self.discard_uncommitted_pages();
+            // Clear dirty pages and page cache before releasing the write lock
+            self.clear_page_cache(true);
+            self.dirty_pages.write().clear();
             self.reset_internal_states();
             self.set_schema_cookie(None);
+            wal.rollback(None);
             wal.end_write_tx();
         } else {
             self.cleanup_read_tx();
@@ -3751,7 +3560,7 @@ impl Pager {
     #[tracing::instrument(skip_all, level = Level::DEBUG)]
     /// Reads a page without going through the page cache. The read is
     /// added to `group`, when given, before it is submitted.
-    pub(crate) fn read_page_no_cache(
+    pub fn read_page_no_cache(
         &self,
         page_idx: i64,
         frame_watermark: Option<u64>,
@@ -3819,14 +3628,14 @@ impl Pager {
 
     /// Like `read_page`, but the disk read, if one is needed, is added to
     /// `group` before it is submitted.
-    pub(super) fn read_page_into(
+    pub fn read_page_into(
         &self,
         page_idx: i64,
         group: Option<&mut CompletionGroup>,
     ) -> IOResultOr<(PageRef, Option<Completion>)> {
         turso_assert_greater_than_or_equal!(page_idx, 0, "pages in pager should be positive, negative might indicate unallocated pages from mvcc or any other nasty bug");
         tracing::debug!("read_page_nonblock(page_idx = {})", page_idx);
-        #[cfg(any(test, feature = "test_helper"))]
+        #[cfg(test)]
         if self.spill_yield.should_yield_for(page_idx) {
             io_yield_one!(crate::Completion::new_yield());
         }
@@ -3835,7 +3644,6 @@ impl Pager {
         } else {
             None
         };
-        let is_pending = pending.is_some();
         let (page, c_disk) = if let Some(pending) = pending {
             // Re-entry: previous call yielded on spill before completing
             // `cache_insert`. Reuse the same PageRef and in-flight disk read
@@ -3873,30 +3681,25 @@ impl Pager {
 
             tracing::debug!("read_page(page_idx = {page_idx}) = reading page from disk");
             let (page, c) = self.read_page_no_cache(page_idx, None, false, group)?;
+            self.insert_pending_read(
+                page_idx,
+                PendingRead {
+                    page: page.clone(),
+                    disk_read: Some(c.clone()),
+                },
+            );
             (page, Some(c))
         };
 
         match self.cache_insert(page_idx as usize, page.clone())? {
             IOResult::Done(()) => {
-                if is_pending {
-                    self.remove_pending_read(page_idx);
-                }
+                self.remove_pending_read(page_idx);
                 Ok(IOResult::Done((page, c_disk)))
             }
             IOResult::IO(IOCompletions(spill_c)) => {
-                // Only a re-entry needs the pending entry, so a read whose
-                // `cache_insert` is done at once makes none. The next call to
-                // `read_page_nonblock(page_idx)` recovers the entry and retries
+                // Leave the pending entry in place; the next call to
+                // `read_page_nonblock(page_idx)` will recover it and retry
                 // `cache_insert` without re-issuing the disk read.
-                if !is_pending {
-                    self.insert_pending_read(
-                        page_idx,
-                        PendingRead {
-                            page,
-                            disk_read: c_disk,
-                        },
-                    );
-                }
                 io_yield_one!(spill_c);
             }
         }
@@ -3974,16 +3777,9 @@ impl Pager {
 
     /// Test-only: arm `read_page` to return `IO(yield)` once for `page_id`
     /// after `skip` matching calls have passed through.
-    #[cfg(any(test, feature = "test_helper"))]
-    pub fn arm_spill_yield_on_read(&self, page_id: i64, skip: usize) {
+    #[cfg(test)]
+    pub(crate) fn arm_spill_yield_on_read(&self, page_id: i64, skip: usize) {
         self.spill_yield.arm(page_id, skip);
-    }
-
-    /// Whether the page is in the page cache. Unlike `cache_get`, this never removes the page.
-    pub fn cache_contains(&self, page_idx: usize) -> bool {
-        self.page_cache
-            .read()
-            .contains_key(&PageCacheKey::new(page_idx))
     }
 
     // Get a page from the cache, if it exists.
@@ -3995,7 +3791,7 @@ impl Pager {
     }
 
     /// Get a page from cache only if it matches the target frame
-    pub(super) fn cache_get_for_checkpoint(
+    pub fn cache_get_for_checkpoint(
         &self,
         page_idx: usize,
         target_frame: u64,
@@ -4024,7 +3820,7 @@ impl Pager {
     }
 
     /// Changes the size of the page cache.
-    pub(crate) fn change_page_cache_size(&self, capacity: usize) -> Result<CacheResizeResult> {
+    pub fn change_page_cache_size(&self, capacity: usize) -> Result<CacheResizeResult> {
         let mut page_cache = self.page_cache.write();
         Ok(page_cache.resize(capacity))
     }
@@ -4054,26 +3850,26 @@ impl Pager {
             io.open_file("test.db", OpenFlags::Create, true).unwrap(),
         ));
         let buffer_pool = BufferPool::begin_init(&io, (pages * page_size) as usize);
-        let shared = Arc::new(SharedPagerState::new(Some(default_page1(None))));
+        let init_page_1 = Arc::new(ArcSwapOption::new(Some(default_page1(None))));
         Pager::new(
             db_file,
             None,
             io,
             PageCache::new(cache_capacity),
             buffer_pool,
-            shared,
+            Arc::new(Mutex::new(())),
+            init_page_1,
         )
         .unwrap()
     }
 
-    pub(crate) fn add_dirty(&self, page: &Page) -> Result<()> {
+    pub fn add_dirty(&self, page: &Page) -> Result<()> {
         turso_assert!(
             page.is_loaded(),
             "page must be loaded in add_dirty() so its contents can be subjournaled",
             { "page_id": page.get().id() }
         );
         self.subjournal_page_if_required(page)?;
-        self.pages_dirtied_count.fetch_add(1, Ordering::Relaxed);
         let mut dirty_pages = self.dirty_pages.write();
         dirty_pages.insert(page.get().id() as u32);
         // Notify cache before marking dirty (page was evictable, now it won't be)
@@ -4088,10 +3884,6 @@ impl Pager {
         }
         page.set_dirty();
         Ok(())
-    }
-
-    pub(crate) fn pages_dirtied_count(&self) -> u64 {
-        self.pages_dirtied_count.load(Ordering::Relaxed)
     }
 
     pub fn wal_state(&self) -> Result<WalState> {
@@ -4241,12 +4033,12 @@ impl Pager {
         }
 
         Ok(CacheFlushStep::Continue(CacheFlushState::Collecting(
-            Box::new(CollectingState {
+            CollectingState {
                 dirty_ids,
                 current_idx: 0,
                 collected_pages: Vec::new(),
                 completions: Vec::new(),
-            }),
+            },
         )))
     }
 
@@ -4256,7 +4048,7 @@ impl Pager {
         &self,
         wal: &Arc<dyn Wal>,
         page_sz: PageSize,
-        mut state: Box<CollectingState>,
+        mut state: CollectingState,
     ) -> Result<CacheFlushStep> {
         while state.current_idx < state.dirty_ids.len() {
             let page_id = state.dirty_ids[state.current_idx];
@@ -4313,7 +4105,7 @@ impl Pager {
         &self,
         wal: &Arc<dyn Wal>,
         page_sz: PageSize,
-        mut state: Box<CollectingState>,
+        mut state: CollectingState,
         page_id: usize,
         page: PageRef,
         completion: Completion,
@@ -4356,7 +4148,7 @@ impl Pager {
         !state.collected_pages.is_empty() && (at_capacity || at_end)
     }
 
-    /// Writes accumulated pages to the WAL before the commit.
+    /// Writes accumulated pages to WAL as a single vectored append.
     #[inline]
     fn flush_page_batch(
         &self,
@@ -4369,15 +4161,13 @@ impl Pager {
         for page in &pages {
             page.set_write_pending();
         }
-        match wal.write_frames_before_commit(pages, page_sz) {
+        match wal.append_frames_vectored(pages, page_sz) {
             Ok(completion) => {
                 state.completions.push(completion);
                 Ok(())
             }
             Err(e) => {
-                // Wait for the earlier batches instead of aborting them: an
-                // abort does not stop a write that started, and each batch
-                // is a group whose children may still run.
+                self.io.cancel(&state.completions)?;
                 self.io.drain_completions(&state.completions)?;
                 Err(e)
             }
@@ -4436,8 +4226,8 @@ impl Pager {
                                         continue;
                                     }
                                     None => {
-                                        // WAL already initialized — write directly.
-                                        return self.spill_write_frames_to_wal(pages);
+                                        // WAL already initialized — append directly.
+                                        return self.spill_append_frames_to_wal(pages);
                                     }
                                 }
                             } else {
@@ -4476,8 +4266,8 @@ impl Pager {
                     if !completion.succeeded() {
                         io_yield_one!(completion);
                     }
-                    // WAL is now initialized; write the spill frames.
-                    return self.spill_write_frames_to_wal(pages);
+                    // WAL is now initialized; append the spill frames.
+                    return self.spill_append_frames_to_wal(pages);
                 }
                 SpillState::WritingToWal { pages, completions } => {
                     for c in &completions {
@@ -4542,16 +4332,16 @@ impl Pager {
         }
     }
 
-    /// Write the prepared spill `pages` to the WAL as frames. Returns `Done`
-    /// if the write completed synchronously, otherwise transitions to
+    /// Append the prepared spill `pages` as WAL frames. Returns `Done` if
+    /// the write completed synchronously, otherwise transitions to
     /// `SpillState::WritingToWal` and yields the write completion. The WAL
     /// must already be initialized (callers route through `PreparingWal*`
     /// first).
-    fn spill_write_frames_to_wal(&self, pages: Vec<PinGuard>) -> IOResultOr<()> {
+    fn spill_append_frames_to_wal(&self, pages: Vec<PinGuard>) -> IOResultOr<()> {
         let wal = self
             .wal
             .as_ref()
-            .expect("spill_write_frames_to_wal requires a WAL");
+            .expect("spill_append_frames_to_wal requires a WAL");
         let page_sz = self.get_page_size().unwrap_or_default();
         let wal_pages: Vec<PageRef> = pages
             .iter()
@@ -4563,7 +4353,7 @@ impl Pager {
                 Ok(p.to_page())
             })
             .collect::<Result<Vec<_>>>()?;
-        let c = wal.write_frames_before_commit(wal_pages, page_sz)?;
+        let c = wal.append_frames_vectored(wal_pages, page_sz)?;
 
         if c.succeeded() {
             // Synchronous completion, WAL tags already set by callback.
@@ -4674,10 +4464,9 @@ impl Pager {
     /// gates the post-commit auto-checkpoint when `should_checkpoint()` is
     /// true.
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub(crate) fn commit_wal(
+    pub fn commit_wal(
         &self,
         allowed_auto_actions: WalAutoActions,
-        checkpoint_threshold: u32,
         sync_mode: SyncMode,
         data_sync_retry: bool,
     ) -> IOResultOr<()> {
@@ -4693,41 +4482,22 @@ impl Pager {
             return Ok(IOResult::IO(c));
         }
 
-        let result = self.commit_wal_inner(
-            allowed_auto_actions,
-            checkpoint_threshold,
-            sync_mode,
-            data_sync_retry,
-        );
+        let result = self.commit_wal_inner(allowed_auto_actions, sync_mode, data_sync_retry);
         if result.is_err() {
             self.commit_info.write().reset();
         }
         result
     }
 
-    pub(crate) fn commit_wal_end(&self) {
+    pub fn commit_wal_end(&self) {
         self.commit_info.write().reset();
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
     #[aristo::intent("A commit frame must reach stable storage via fsync before the transaction is reported as durable\n", id = "aristos:wal_commit_requires_fsync", verify = "full", parent = "wal_protocol_correctness")]
-    #[aristo::intent(
-        "With data_sync_retry off, a failed WAL fsync of a commit panics before the \
-         commit reports success. The check runs where Wal::sync returns the error, \
-         where WaitSync reads the finished completion, and in CommitInfo::reset when \
-         the rollback runs after the commit yielded. A failed fsync can make the \
-         kernel drop dirty WAL pages, so a later fsync that succeeds does not make the \
-         earlier frames durable. An aborted completion comes from IO::cancel, not \
-         from the kernel, so it is not a failure. The WAL header fsync, the \
-         checkpoint fsyncs and wal_insert_end do not follow this rule yet.",
-        verify = "neural",
-        id = "wal_commit_fsync_failure_is_fatal",
-        parent = "wal_protocol_correctness"
-    )]
     fn commit_wal_inner(
         &self,
         allowed_auto_actions: WalAutoActions,
-        checkpoint_threshold: u32,
         sync_mode: SyncMode,
         data_sync_retry: bool,
     ) -> IOResultOr<()> {
@@ -4811,7 +4581,7 @@ impl Pager {
                         commit_info.state = CommitState::WaitBatchedReads { db_size };
                         continue;
                     }
-                    commit_info.state = CommitState::RewriteStaleChecksums { db_size };
+                    commit_info.state = CommitState::PrepareFrames { db_size };
                 }
                 CommitState::WaitBatchedReads { db_size } => {
                     let reads = self.commit_completion();
@@ -4827,11 +4597,7 @@ impl Pager {
                     }
                     // All reads complete and successful, proceed to frame preparation
                     commit_info.completion_group = None;
-                    commit_info.state = CommitState::RewriteStaleChecksums { db_size };
-                }
-                CommitState::RewriteStaleChecksums { db_size } => {
-                    return_if_io!(wal.rewrite_stale_checksums());
-                    self.commit_info.write().state = CommitState::PrepareFrames { db_size };
+                    commit_info.state = CommitState::PrepareFrames { db_size };
                 }
                 CommitState::PrepareFrames { db_size } => {
                     let page_sz = self.get_page_size_unchecked();
@@ -4937,26 +4703,14 @@ impl Pager {
                     // A pending fsync means a previous entry into this state
                     // already submitted it; wait on it instead of submitting
                     // a second one.
-                    let pending = self
-                        .commit_info
-                        .read()
-                        .pending_sync
-                        .as_ref()
-                        .map(|pending| pending.completion.clone());
+                    let pending = self.commit_info.read().pending_sync.clone();
                     let need_fsync =
                         !self.commit_info.read().prepared_frames.is_empty() || wal.is_dirty();
                     let sync_c = match pending {
                         Some(c) => Some(c),
                         None if sync_mode == SyncMode::Full && need_fsync => {
-                            // UnixIO, WindowsIO and GenericIO return a failed fsync
-                            // here instead of failing the completion.
-                            let sync_c = wal.sync(self.get_sync_type()).inspect_err(|err| {
-                                assert_sync_error_may_retry(data_sync_retry, err)
-                            })?;
-                            self.commit_info.write().pending_sync = Some(PendingSync {
-                                completion: sync_c.clone(),
-                                data_sync_retry,
-                            });
+                            let sync_c = wal.sync(self.get_sync_type())?;
+                            self.commit_info.write().pending_sync = Some(sync_c.clone());
                             Some(sync_c)
                         }
                         None => None,
@@ -4968,14 +4722,16 @@ impl Pager {
                         }
                         // Check for fsync error as we might need to panic on data_sync_retry=off
                         let mut commit_info = self.commit_info.write();
-                        if let Some(err) = sync_c.get_error() {
+                        if !sync_c.succeeded() {
                             commit_info.pending_sync = None;
                             commit_info.prepared_frames.clear();
 
-                            assert_sync_error_may_retry(
-                                data_sync_retry,
-                                &LimboError::CompletionError(err),
-                            );
+                            if !data_sync_retry {
+                                panic!(
+                                    "fsync error (data_sync_retry=off): {:?}",
+                                    sync_c.get_error()
+                                );
+                            }
                             return Err(LimboError::CompletionError(CompletionError::IOError(
                                 std::io::ErrorKind::Other,
                                 "sync",
@@ -5003,7 +4759,7 @@ impl Pager {
                     commit_info.prepared_frames.clear();
 
                     let need_checkpoint = allowed_auto_actions.contains(WalAutoActions::Checkpoint)
-                        && wal.should_checkpoint(checkpoint_threshold);
+                        && wal.should_checkpoint();
                     if need_checkpoint {
                         commit_info.state = CommitState::AutoCheckpoint;
                     }
@@ -5063,7 +4819,7 @@ impl Pager {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub(crate) fn wal_get_frame(&self, frame_no: u64, frame: Arc<Buffer>) -> Result<Completion> {
+    pub fn wal_get_frame(&self, frame_no: u64, frame: &mut [u8]) -> Result<Completion> {
         let Some(wal) = self.wal.as_ref() else {
             turso_soft_unreachable!("wal_get_frame() called on database without WAL");
             return Err(LimboError::InternalError(
@@ -5074,26 +4830,7 @@ impl Pager {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
-    #[aristo::intent(
-        "The cached page is updated only from a frame past the end of the WAL, because a frame already in the WAL can be older than the cached page.",
-        verify = "full",
-        id = "wal_insert_frame_updates_cache_only_from_new_frames"
-    )]
-    #[aristo::intent(
-        "A cached page updated from a frame is marked with that frame's number, so rollback can drop it.",
-        verify = "full",
-        id = "wal_insert_frame_marks_cached_page_with_frame_number"
-    )]
-    pub(crate) fn wal_insert_frame(&self, frame_no: u64, frame: &[u8]) -> Result<WalFrameInfo> {
-        turso_assert!(
-            self.is_authenticated(),
-            "WAL frame insertion requires an authenticated pager"
-        );
-        if frame.len() < crate::storage::sqlite3_ondisk::WAL_FRAME_HEADER_SIZE {
-            return Err(LimboError::InvalidArgument(
-                "WAL frame is shorter than its header".into(),
-            ));
-        }
+    pub fn wal_insert_frame(&self, frame_no: u64, frame: &[u8]) -> Result<WalFrameInfo> {
         let Some(wal) = self.wal.as_ref() else {
             turso_soft_unreachable!("wal_insert_frame() called on database without WAL");
             return Err(LimboError::InternalError(
@@ -5101,43 +4838,6 @@ impl Pager {
             ));
         };
         let (header, raw_page) = parse_wal_frame_header(frame);
-        if header.page_number == 0 {
-            return Err(LimboError::InvalidArgument(
-                "WAL frame page number must be one-based".into(),
-            ));
-        }
-        if self.encryption_cipher() != CipherMode::None || self.has_external_page_codec() {
-            if raw_page.len() != self.get_page_size_unchecked().get() as usize {
-                return Err(LimboError::InvalidArgument(
-                    "WAL import cannot change the protected page size".into(),
-                ));
-            }
-            let reserved = self.io_ctx.read().get_reserved_space_bytes();
-            if header.page_number == 1 {
-                let imported: &DatabaseHeader =
-                    bytemuck::from_bytes(&raw_page[..DatabaseHeader::SIZE]);
-                if !raw_page.starts_with(SQLITE_HEADER)
-                    || imported.page_size.get() != self.get_page_size_unchecked().get()
-                    || imported.reserved_space != reserved
-                {
-                    return Err(LimboError::InvalidArgument(
-                        "WAL import cannot change the protected page layout".into(),
-                    ));
-                }
-            }
-            // Encryption stores its nonce and tag in the reserved tail, so a
-            // plaintext page must leave the tail empty.
-            if self.encryption_cipher() != CipherMode::None
-                && raw_page[raw_page.len() - reserved as usize..]
-                    .iter()
-                    .any(|byte| *byte != 0)
-            {
-                return Err(LimboError::InvalidArgument(
-                    "WAL import page has a non-empty encryption reserve".into(),
-                ));
-            }
-        }
-        let frame_is_new = frame_no > wal.get_max_frame();
 
         wal.write_frame_raw(
             self.buffer_pool.clone(),
@@ -5147,19 +4847,13 @@ impl Pager {
             raw_page,
             self.get_sync_type(),
         )?;
-        let cached_page = if frame_is_new {
-            self.cache_get(header.page_number as usize)?
-        } else {
-            None
-        };
-        if let Some(page) = cached_page {
+        if let Some(page) = self.cache_get(header.page_number as usize)? {
             let content = page.get_contents();
             content.as_ptr().copy_from_slice(raw_page);
             turso_assert!(
                 page.get().id() == header.page_number as usize,
                 "page has unexpected id"
             );
-            page.set_wal_tag(frame_no, wal.checkpoint_epoch());
         }
         if header.page_number == 1 {
             let db_size = self.io.block(|| {
@@ -5206,12 +4900,11 @@ impl Pager {
     fn reset_checkpoint_state(&self) {
         self.clear_checkpoint_state();
         self.commit_info.write().state = CommitState::PrepareWal;
-        *self.header_ref_state.write() = HeaderRefState::Start;
     }
 
     /// Reset checkpoint state machine to initial state.
     /// Use this to clean up after a failed explicit checkpoint (PRAGMA wal_checkpoint).
-    pub(crate) fn clear_checkpoint_state(&self) {
+    pub fn clear_checkpoint_state(&self) {
         let mut state = self.checkpoint_state.write();
         state.phase = CheckpointPhase::NotCheckpointing;
         state.result = None;
@@ -5221,11 +4914,11 @@ impl Pager {
 
     /// Clean up after a auto-checkpoint failure.
     /// Auto-checkpoint executed outside of the main transaction - so WAL transaction was already finalized
-    fn cleanup_after_auto_checkpoint_failure(&self) {
+    pub fn cleanup_after_auto_checkpoint_failure(&self) {
         self.cleanup_after_checkpoint_failure();
     }
 
-    pub(crate) fn cleanup_after_checkpoint_failure(&self) {
+    pub fn cleanup_after_checkpoint_failure(&self) {
         self.reset_checkpoint_state();
         if let Some(wal) = self.wal.as_ref() {
             wal.abort_checkpoint();
@@ -5288,7 +4981,7 @@ impl Pager {
         )
     }
 
-    pub(crate) fn vacuum_checkpoint_with_held_lock(
+    pub fn vacuum_checkpoint_with_held_lock(
         &self,
         sync_mode: crate::SyncMode,
         clear_page_cache: bool,
@@ -5363,7 +5056,7 @@ impl Pager {
                     } else {
                         state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
                     }
-                    state.result = Some(Box::new(res));
+                    state.result = Some(res);
                 }
                 CheckpointPhase::TruncateDbFile {
                     sync_mode,
@@ -5660,7 +5353,7 @@ impl Pager {
 
                     // Clear page cache only if requested (explicit checkpoints do this, auto-checkpoint does not)
                     if clear_page_cache {
-                        self.cursors.invalidate_all();
+                        self.invalidate_all_cursors();
                         self.page_cache.write().clear(false).map_err(|e| {
                             res.release_guard();
                             LimboError::InternalError(format!("Failed to clear page cache: {e:?}"))
@@ -5670,14 +5363,14 @@ impl Pager {
                     // Release checkpoint guard
                     res.release_guard();
 
-                    return Ok(IOResult::Done(*res));
+                    return Ok(IOResult::Done(res));
                 }
             }
         }
     }
 
     #[cfg(feature = "simulator")]
-    pub(crate) fn run_checkpoint_until_post_sync_gap_for_testing(
+    pub fn run_checkpoint_until_post_sync_gap_for_testing(
         &self,
         mode: CheckpointMode,
     ) -> Result<u64> {
@@ -5711,13 +5404,13 @@ impl Pager {
     /// Test-only: evict clean, unpinned pages WITHOUT invalidating cursors, so we
     /// can exercise what happens to a cursor that still holds a `PageRef` to an
     /// evicted (buffer-taken) page — the exact hazard normal LRU eviction creates.
-    #[cfg(any(test, feature = "test_helper"))]
+    #[cfg(test)]
     pub fn test_evict_all_unpinned_clean(&self) {
         self.page_cache.write().test_evict_all_unpinned_clean();
     }
 
     pub fn clear_page_cache(&self, clear_dirty: bool) {
-        self.cursors.invalidate_all();
+        self.invalidate_all_cursors();
         let dirty_pages = self.dirty_pages.write();
         let mut cache = self.page_cache.write();
         for page_id in dirty_pages.iter() {
@@ -5743,9 +5436,9 @@ impl Pager {
     /// database handle, SQLite checks if if there are other connections to the
     /// same database, and if there are no other database connection (if the
     /// connection being closed is the last open connection to the database),
-    /// then SQLite performs a checkpoint before closing the connection and
+    /// then SQLite performs a [checkpoint] before closing the connection and
     /// deletes the WAL file.
-    pub(crate) fn checkpoint_shutdown(
+    pub fn checkpoint_shutdown(
         &self,
         allowed_auto_actions: WalAutoActions,
         sync_mode: crate::SyncMode,
@@ -5788,7 +5481,7 @@ impl Pager {
     /// This is a convenience wrapper around `checkpoint()` that blocks until completion.
     /// Explicit checkpoints clear the page cache after completion.
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub(crate) fn blocking_checkpoint(
+    pub fn blocking_checkpoint(
         &self,
         mode: CheckpointMode,
         sync_mode: crate::SyncMode,
@@ -5855,7 +5548,7 @@ impl Pager {
                         }
                         None => return_if_io!(self.read_page(page_id as i64)),
                     };
-                    page.get().clear_overflow_cells();
+                    page.get().overflow_cells.clear();
                     header.freelist_pages = (header.freelist_pages.get() + 1).into();
 
                     let trunk_page_id = header.freelist_trunk_page.get();
@@ -5948,17 +5641,12 @@ impl Pager {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub(super) fn allocate_page1(&self) -> IOResultOr<PageRef> {
-        turso_assert!(
-            self.is_authenticated(),
-            "page allocation requires an authenticated pager"
-        );
+    pub fn allocate_page1(&self) -> IOResultOr<PageRef> {
         let state = self.allocate_page1_state.read().clone();
         match state {
             AllocatePage1State::Start => {
                 turso_assert!(!self.db_initialized());
                 tracing::trace!("allocate_page1(Start)");
-                self.reset_page_size_in_encryption_ctx(self.get_page_size_unchecked());
 
                 let IOResult::Done(mut default_header) = self.with_header(|header| *header)? else {
                     panic!("DB should not be initialized and should not do any IO");
@@ -5976,7 +5664,9 @@ impl Pager {
                 default_header.reserved_space = reserved_space_bytes;
                 self.set_reserved_space(reserved_space_bytes);
 
-                turso_assert_eq!(Some(default_header.page_size), self.get_page_size());
+                if let Some(size) = self.get_page_size() {
+                    default_header.page_size = size;
+                }
 
                 tracing::debug!(
                     "allocate_page1(Start) page_size = {:?}, reserved_space = {}",
@@ -6003,12 +5693,6 @@ impl Pager {
                     (default_header.page_size.get() - default_header.reserved_space as u32)
                         as usize,
                 );
-                // The page cache never evicts or spills page 1, so an
-                // ephemeral pager never reads it back from its file.
-                if self.ephemeral.load(Ordering::Relaxed) {
-                    page1.pin();
-                    return self.finish_allocate_page1(page1);
-                }
                 let c = begin_write_btree_page(self, &page1, None)?;
 
                 // Pin page1 to prevent eviction while stored in state machine
@@ -6057,7 +5741,7 @@ impl Pager {
             LimboError::InternalError(format!("Failed to insert page 1 into cache: {e:?}"))
         })?;
         // After we wrote the header page, we may now set this None, to signify we initialized
-        self.shared.set_initial_page_1(None);
+        self.init_page_1.store(None);
         page.unpin();
         *self.allocate_page1_state.write() = AllocatePage1State::Done;
         Ok(IOResult::Done(page))
@@ -6072,22 +5756,14 @@ impl Pager {
 
     /// Tries to reuse a page from the freelist if available.
     /// If not, allocates a new page which increases the database size.
-    /// All bytes of the page are zero.
     ///
     /// FIXME: implement sqlite's 'nearby' parameter and use AllocMode.
     ///        SQLite's allocate_page() equivalent has a parameter 'nearby' which is a hint about the page number we want to have for the allocated page.
     ///        We should use this parameter to allocate the page in the same way as SQLite does; instead now we just either take the first available freelist page
     ///        or allocate a new page.
-    pub fn allocate_page(&self) -> IOResultOr<PageRef> {
-        self.allocate_page_with(true)
-    }
-
-    /// Allocates a page as [Pager::allocate_page] does. When `zero_page` is
-    /// false, the bytes of the page are not set to zero: they can be the bytes
-    /// of an earlier page, or of an earlier use of its buffer.
     #[allow(clippy::readonly_write_lock)]
     #[instrument(skip_all, level = Level::DEBUG)]
-    fn allocate_page_with(&self, zero_page: bool) -> IOResultOr<PageRef> {
+    pub fn allocate_page(&self) -> IOResultOr<PageRef> {
         // Ensure cache has room before allocating (we may spill dirty pages first)
         return_if_io!(self.ensure_cache_space());
 
@@ -6099,15 +5775,54 @@ impl Pager {
             tracing::debug!("allocate_page(state={:?})", state);
             match &mut *state {
                 AllocatePageState::Start => {
-                    let current_db_size = header.database_size.get();
-                    tracing::debug!("allocate_page(database_size={})", current_db_size);
+                    let old_db_size = header.database_size.get();
+                    #[cfg(feature = "autovacuum")]
+                    let mut new_db_size = old_db_size;
+                    #[cfg(not(feature = "autovacuum"))]
+                    let new_db_size = old_db_size;
+
+                    tracing::debug!("allocate_page(database_size={})", new_db_size);
+                    #[cfg(feature = "autovacuum")]
+                    {
+                        //  If the following conditions are met, allocate a pointer map page, add to cache and increment the database size
+                        //  - autovacuum is enabled
+                        //  - the last page is a pointer map page
+                        if matches!(
+                            AutoVacuumMode::from(self.auto_vacuum_mode.load(Ordering::SeqCst)),
+                            AutoVacuumMode::Full
+                        ) && is_ptrmap_page(new_db_size + 1, header.page_size.get() as usize)
+                        {
+                            // we will allocate a ptrmap page, so increment size
+                            new_db_size += 1;
+                            // Make the ptrmap allocation idempotent across
+                            // spill-yield re-entries: only allocate + insert
+                            // if the cache doesn't already contain it. The
+                            // read-then-write pattern is safe because
+                            // `allocate_page` holds the only writer for
+                            // `database_size`/`freelist_trunk_page`; no
+                            // concurrent caller can race in between.
+                            let page_key = PageCacheKey::new(new_db_size as usize);
+                            let already_present = {
+                                let cache = self.page_cache.read();
+                                cache.contains_key(&page_key)
+                            };
+                            if !already_present {
+                                let page = allocate_new_page(new_db_size as i64, &self.buffer_pool);
+                                self.add_dirty(&page)?;
+                                self.page_cache.write().force_insert_page(page_key, page)?;
+                            }
+                        }
+                    }
 
                     let first_freelist_trunk_page_id = header.freelist_trunk_page.get();
                     if first_freelist_trunk_page_id == 0 {
-                        *state = AllocatePageState::AllocateNewPage { current_db_size };
+                        *state = AllocatePageState::AllocateNewPage {
+                            current_db_size: new_db_size,
+                        };
                         continue;
                     }
-                    // Spill yield routes back through `Start`; `trunk_page.pin()`
+                    // Spill yield routes back through `Start`; the ptrmap
+                    // allocation above is idempotent and `trunk_page.pin()`
                     // happens only after `Done`, so no double-pin.
                     let (trunk_page, c) =
                         return_if_io!(self.read_page(first_freelist_trunk_page_id as i64));
@@ -6135,12 +5850,6 @@ impl Pager {
                         let page_contents = trunk_page.get_contents();
                         let next_leaf_page_id =
                             page_contents.read_u32_no_offset(FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR);
-                        if next_leaf_page_id < 2 || next_leaf_page_id > header.database_size.get() {
-                            crate::bail_corrupt_error!(
-                                "freelist leaf page {next_leaf_page_id} is outside the database of {} pages",
-                                header.database_size.get()
-                            );
-                        }
                         // Pin + state-advance happen only on `Done` so a
                         // spill yield doesn't double-pin the leaf page.
                         let (leaf_page, c) =
@@ -6172,15 +5881,13 @@ impl Pager {
                     header.freelist_trunk_page = next_trunk_page_id.into();
                     header.freelist_pages = (header.freelist_pages.get() - 1).into();
                     self.add_dirty(trunk_page)?;
-                    if !trunk_page.get_contents().overflow_cells.is_empty() {
-                        crate::bail_corrupt_error!(
-                            "freelist trunk page {} is in use by a b-tree",
-                            trunk_page.get().id()
-                        );
-                    }
-                    if zero_page {
-                        trunk_page.get_contents().as_ptr().fill(0);
-                    }
+                    // zero out the page
+                    turso_assert!(
+                        trunk_page.get_contents().overflow_cells.is_empty(),
+                        "Freelist trunk page has overflow cells",
+                        { "page_id": trunk_page.get().id() }
+                    );
+                    trunk_page.get_contents().as_ptr().fill(0);
                     let page_key = PageCacheKey::new(trunk_page.get().id());
                     {
                         let page_cache = self.page_cache.read();
@@ -6208,15 +5915,13 @@ impl Pager {
                     );
                     let page_contents = trunk_page.get_contents();
                     self.add_dirty(leaf_page)?;
-                    if !leaf_page.get_contents().overflow_cells.is_empty() {
-                        crate::bail_corrupt_error!(
-                            "freelist leaf page {} is in use by a b-tree",
-                            leaf_page.get().id()
-                        );
-                    }
-                    if zero_page {
-                        leaf_page.get_contents().as_ptr().fill(0);
-                    }
+                    // zero out the page
+                    turso_assert!(
+                        leaf_page.get_contents().overflow_cells.is_empty(),
+                        "Freelist leaf page has overflow cells",
+                        { "page_id": leaf_page.get().id() }
+                    );
+                    leaf_page.get_contents().as_ptr().fill(0);
                     let page_key = PageCacheKey::new(leaf_page.get().id());
                     {
                         let page_cache = self.page_cache.read();
@@ -6261,25 +5966,16 @@ impl Pager {
                 AllocatePageState::AllocateNewPage { current_db_size } => {
                     let mut new_db_size = *current_db_size + 1;
 
-                    // As in SQLite's allocateBtreePage, a pointer map page is only created
-                    // when the file grows: if the next page is a pointer map page, it is
-                    // allocated too and the page after it is returned.
-                    #[cfg(feature = "autovacuum")]
-                    let mut ptrmap_page_id = None;
-                    #[cfg(feature = "autovacuum")]
-                    if matches!(
-                        AutoVacuumMode::from(self.auto_vacuum_mode.load(Ordering::SeqCst)),
-                        AutoVacuumMode::Full
-                    ) && is_ptrmap_page(new_db_size, header.page_size.get() as usize)
-                    {
-                        ptrmap_page_id = Some(new_db_size);
-                        new_db_size += 1;
-                    }
-
                     // if new_db_size reaches the pending page, we need to allocate a new one
-                    let pending_byte_page_id = self.pending_byte_page_id();
-                    let skips_pending_byte_page = Some(new_db_size) == pending_byte_page_id;
-                    if skips_pending_byte_page {
+                    if Some(new_db_size) == self.pending_byte_page_id() {
+                        let richard_hipp_special_page =
+                            allocate_new_page(new_db_size as i64, &self.buffer_pool);
+                        self.add_dirty(&richard_hipp_special_page)?;
+                        let page_key = PageCacheKey::new(richard_hipp_special_page.get().id());
+                        self.page_cache
+                            .write()
+                            .force_insert_page(page_key, richard_hipp_special_page)?;
+                        // HIPP special page is assumed to zeroed and should never be read or written to by the BTREE
                         new_db_size += 1;
                     }
 
@@ -6289,31 +5985,8 @@ impl Pager {
                         return Err(LimboError::DatabaseFull.into());
                     }
 
-                    #[cfg(feature = "autovacuum")]
-                    if let Some(ptrmap_page_id) = ptrmap_page_id {
-                        let page = allocate_new_page(ptrmap_page_id as i64, &self.buffer_pool);
-                        self.add_dirty(&page)?;
-                        let page_key = PageCacheKey::new(ptrmap_page_id as usize);
-                        self.page_cache.write().force_insert_page(page_key, page)?;
-                    }
-
-                    if skips_pending_byte_page {
-                        // HIPP special page is assumed to zeroed and should never be read or written to by the BTREE
-                        let richard_hipp_special_page =
-                            allocate_new_page((new_db_size - 1) as i64, &self.buffer_pool);
-                        self.add_dirty(&richard_hipp_special_page)?;
-                        let page_key = PageCacheKey::new(richard_hipp_special_page.get().id());
-                        self.page_cache
-                            .write()
-                            .force_insert_page(page_key, richard_hipp_special_page)?;
-                    }
-
                     // FIXME: should reserve page cache entry before modifying the database
-                    let page = if zero_page {
-                        allocate_new_page(new_db_size as i64, &self.buffer_pool)
-                    } else {
-                        new_loaded_page(new_db_size as i64, self.buffer_pool.get_page())
-                    };
+                    let page = allocate_new_page(new_db_size as i64, &self.buffer_pool);
                     {
                         // setup page and add to cache
                         self.add_dirty(&page)?;
@@ -6331,7 +6004,7 @@ impl Pager {
         }
     }
 
-    pub(super) fn upsert_page_in_cache(
+    pub fn upsert_page_in_cache(
         &self,
         id: usize,
         page: PageRef,
@@ -6380,16 +6053,20 @@ impl Pager {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
-    #[spec(
-        requires: [self.no_wal_spill_write_in_flight()],
-    )]
     pub fn rollback(&self, schema_did_change: bool, connection: &Connection, is_write: bool) {
         tracing::debug!(schema_did_change);
         if is_write {
-            if let Some(wal) = self.wal.as_ref() {
-                wal.rollback(None);
-            }
-            self.discard_uncommitted_pages();
+            let clear_dirty = true;
+            // The page cache only needs to be cleared if we are rolling back a write transaction.
+            // If a read transaction rolls back, and the next read transaction detects that the
+            // database has changed in between (see db_changed() in wal.rs), then the page cache
+            // will be cleared. Since the read transaction itself has not modified anything, it can proceed
+            // with its cached pages in case the database has NOT changed in between.
+            //
+            // Even in the case of a write transaction, clearing the entire page cache is overkill,
+            // since we only need to clear the dirty pages that were modified by the write transaction.
+            self.clear_page_cache(clear_dirty);
+            self.dirty_pages.write().clear();
         } else {
             turso_assert!(
                 self.dirty_pages.read().is_empty(),
@@ -6401,48 +6078,12 @@ impl Pager {
         self.set_schema_cookie(None);
         if schema_did_change {
             *connection.schema.write() = connection.db.clone_schema();
-            // Programs prepared against the rolled-back schema may use btrees
-            // that no longer exist, and later DDL can bring the schema version
-            // back to the number they were prepared with.
-            connection.bump_prepare_context_generation();
         }
-    }
-
-    /// Returns true if no spill write to the WAL is in flight. A rollback
-    /// drops the spill state without waiting for its writes, and then rewinds
-    /// the WAL. A write that finishes after that writes a frame above the new
-    /// `max_frame` and tags its page with that frame. A completion that
-    /// finished cannot become unfinished again, so a true result stays true
-    /// even when another thread finishes completions.
-    #[cfg(anodized_panic)]
-    fn no_wal_spill_write_in_flight(&self) -> bool {
-        !matches!(&*self.spill_state.read(), SpillState::WritingToWal { completions, .. }
-            if completions.iter().any(|c| !c.finished()))
-    }
-
-    /// pagerRollbackWal (pager.c): drop only the pages the transaction
-    /// changed and keep the rest of the cache. Must run after the WAL is
-    /// rolled back, so that its max frame is the last committed frame.
-    #[aristo::intent(
-        "The WAL is rolled back before this runs, so the WAL's max frame is the last committed frame.",
-        verify = "full",
-        id = "wal_rollback_runs_before_cache_discard"
-    )]
-    fn discard_uncommitted_pages(&self) {
-        // Without the write lock, another connection can commit frames with the
-        // numbers this transaction used. A page tagged with such a frame looks
-        // committed, so it would stay in the cache with uncommitted contents.
-        turso_assert!(
-            self.wal.as_ref().is_none_or(|wal| wal.holds_write_lock()),
-            "rollback must discard pages while holding the WAL write lock"
-        );
-        self.cursors.invalidate_all();
-        let committed_max_frame = self.wal.as_ref().map_or(0, |wal| wal.get_max_frame());
-        let mut dirty_pages = self.dirty_pages.write();
-        self.page_cache
-            .write()
-            .discard_uncommitted_pages(&dirty_pages, committed_max_frame);
-        dirty_pages.clear();
+        if is_write {
+            if let Some(wal) = self.wal.as_ref() {
+                wal.rollback(None);
+            }
+        }
     }
 
     fn reset_internal_states(&self) {
@@ -6454,7 +6095,8 @@ impl Pager {
         *self.free_page_state.write() = FreePageState::Start;
         *self.spill_state.write() = SpillState::Idle;
         #[cfg(feature = "autovacuum")]
-        if let Some(vacuum_state) = self.vacuum_state.write().as_deref_mut() {
+        {
+            let mut vacuum_state = self.vacuum_state.write();
             vacuum_state.ptrmap_get_state = PtrMapGetState::Start;
             vacuum_state.ptrmap_put_state = PtrMapPutState::Start;
             vacuum_state.btree_create_vacuum_full_state = BtreeCreateVacuumFullState::Start;
@@ -6472,41 +6114,16 @@ impl Pager {
     }
 
     pub fn with_header_mut<T>(&self, f: impl Fn(&mut DatabaseHeader) -> T) -> IOResultOr<T> {
-        let header_ref = return_if_io!(HeaderRef::from_pager(self));
-        let mut header = *header_ref.borrow();
-        let result = f(&mut header);
-        let cipher = self.encryption_cipher();
-        if cipher != CipherMode::None
-            && (header.page_size != self.get_page_size_unchecked()
-                || header.reserved_space as usize != cipher.metadata_size())
-        {
-            return Err(LimboError::InvalidArgument(
-                "encrypted database page layout is fixed when opening the database".into(),
-            )
-            .into());
-        }
-        self.add_dirty(&header_ref.0)?;
-        header_ref.0.get_contents().write_database_header(&header);
+        let header_ref = return_if_io!(HeaderRefMut::from_pager(self));
+        let header = header_ref.borrow_mut();
+        let result = f(header);
         // Update cached schema cookie after modification
         self.set_schema_cookie(Some(header.schema_cookie.get()));
         Ok(IOResult::Done(result))
     }
 
-    pub(crate) fn shares_database_state(&self, shared: &Arc<SharedPagerState>) -> bool {
-        Arc::ptr_eq(&self.shared, shared)
-    }
-
     pub fn is_encryption_ctx_set(&self) -> bool {
         self.io_ctx.read().encryption_context().is_some()
-    }
-
-    pub(crate) fn is_authenticated(&self) -> bool {
-        self.shared.encryption_cipher() == CipherMode::None
-            || self.encryption_verified.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn encryption_cipher(&self) -> CipherMode {
-        self.shared.encryption_cipher()
     }
 
     pub(crate) fn has_external_page_codec(&self) -> bool {
@@ -6521,17 +6138,82 @@ impl Pager {
         self.enable_encryption.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn set_authenticated_header(&mut self, header: AuthenticatedHeader) -> Result<()> {
-        let (page_size, reserved_space, io_ctx) = header.into_parts(&self.shared)?;
-        self.set_page_size(page_size);
-        if let Some(reserved_space) = reserved_space {
-            self.set_reserved_space(reserved_space);
+    pub fn set_encryption_context(
+        &self,
+        cipher_mode: CipherMode,
+        key: &EncryptionKey,
+    ) -> Result<()> {
+        // we will set the encryption context only if the encryption is opted-in.
+        if !self.enable_encryption.load(Ordering::SeqCst) {
+            return Err(LimboError::InvalidArgument(
+                "encryption is an opt in feature. enable it via passing `--experimental-encryption`"
+                    .into(),
+            ));
         }
-        *self.io_ctx.write() = io_ctx.clone();
+        if self.has_external_page_codec() {
+            return Err(LimboError::InvalidArgument(
+                "cannot configure built-in encryption while an external page codec is installed"
+                    .into(),
+            ));
+        }
+
+        let page_size = self.get_page_size_unchecked().get() as usize;
+        let encryption_ctx = EncryptionContext::new(cipher_mode, key, page_size)?;
+        {
+            let mut io_ctx = self.io_ctx.write();
+            io_ctx.set_encryption(encryption_ctx);
+        }
+        let Some(wal) = self.wal.as_ref() else {
+            return Ok(());
+        };
+        wal.set_io_context(self.io_ctx.read().clone());
+        // whenever we set the encryption context, lets reset the page cache. The page cache
+        // might have been loaded with page 1 to initialise the connection. During initialisation,
+        // we only read the header which is unencrypted, but the rest of the page is. If so, lets
+        // clear the cache.
+        self.clear_page_cache(false);
+        // Also invalidate cached schema cookie to force re-read of page 1 with encryption
+        self.set_schema_cookie(None);
+        Ok(())
+    }
+
+    pub(crate) fn set_page_codec(&self, codec: Arc<dyn PageCodec>) -> Result<()> {
+        if self.is_encryption_ctx_set() {
+            return Err(LimboError::InvalidArgument(
+                "cannot install an external page codec while built-in encryption is configured"
+                    .into(),
+            ));
+        }
+        let required_reserved_space = codec.required_reserved_bytes();
+        if let Some(reserved_space) = self.get_reserved_space() {
+            if reserved_space != required_reserved_space {
+                return Err(LimboError::InvalidArgument(format!(
+                    "page codec requires exactly {required_reserved_space} reserved bytes, but database provides {reserved_space}"
+                )));
+            }
+        } else {
+            if let Some(page_size) = self.get_page_size() {
+                if !page_size.has_valid_reserved_space(required_reserved_space) {
+                    return Err(LimboError::InvalidArgument(format!(
+                        "page codec requires {} reserved bytes, which leaves less than {} usable bytes for page size {}",
+                        required_reserved_space,
+                        PageSize::MIN_USABLE_SPACE,
+                        page_size.get()
+                    )));
+                }
+            }
+            self.set_reserved_space(required_reserved_space);
+        }
+        {
+            let mut io_ctx = self.io_ctx.write();
+            io_ctx.set_page_codec(codec);
+        }
         if let Some(wal) = self.wal.as_ref() {
+            let io_ctx = self.io_ctx.read().clone();
             wal.set_io_context(io_ctx);
         }
-        self.encryption_verified.store(true, Ordering::Release);
+        self.clear_page_cache(false);
+        self.set_schema_cookie(None);
         Ok(())
     }
 
@@ -6544,26 +6226,21 @@ impl Pager {
         wal.set_io_context(self.io_ctx.read().clone())
     }
 
-    pub(crate) fn set_reserved_space_bytes(&self, value: u8) {
+    pub fn set_reserved_space_bytes(&self, value: u8) {
         self.set_reserved_space(value);
     }
 
     /// Encryption is an opt-in feature. If the flag is passed, then enable the encryption on
     /// pager, which is then used to set it on the IOContext.
-    pub(crate) fn enable_encryption(&self, enable: bool) {
+    pub fn enable_encryption(&self, enable: bool) {
         self.enable_encryption.store(enable, Ordering::SeqCst);
     }
 }
 
-/// Makes a new page `page_id` whose bytes are all zero.
-pub(super) fn allocate_new_page(page_id: i64, buffer_pool: &Arc<BufferPool>) -> PageRef {
-    new_loaded_page(page_id, buffer_pool.get_zeroed_page())
-}
-
-/// Makes a new page `page_id` that holds the bytes of `buffer`.
-fn new_loaded_page(page_id: i64, buffer: Buffer) -> PageRef {
+pub fn allocate_new_page(page_id: i64, buffer_pool: &Arc<BufferPool>) -> PageRef {
     let page = Arc::new(Page::new(page_id));
     {
+        let buffer = buffer_pool.get_page();
         let inner = page.get();
         inner.set_buffer(Arc::new(buffer));
         page.set_loaded();
@@ -6572,14 +6249,9 @@ fn new_loaded_page(page_id: i64, buffer: Buffer) -> PageRef {
     page
 }
 
-pub(crate) fn default_page1(cipher: Option<&CipherMode>) -> PageRef {
-    default_page1_with_size(cipher, PageSize::default())
-}
-
-pub(crate) fn default_page1_with_size(cipher: Option<&CipherMode>, size: PageSize) -> PageRef {
+pub fn default_page1(cipher: Option<&CipherMode>) -> PageRef {
     // New Database header for empty Database
     let mut default_header = DatabaseHeader::default();
-    default_header.page_size = size;
 
     if let Some(cipher) = cipher {
         // we will set the reserved space bytes as required by either the encryption
@@ -6613,18 +6285,18 @@ pub(crate) fn default_page1_with_size(cipher: Option<&CipherMode>, size: PageSiz
 #[derive(Debug, Clone, Copy)]
 pub struct CreateBTreeFlags(pub u8);
 impl CreateBTreeFlags {
-    const TABLE: u8 = 0b0001;
-    const INDEX: u8 = 0b0010;
+    pub const TABLE: u8 = 0b0001;
+    pub const INDEX: u8 = 0b0010;
 
     pub fn new_table() -> Self {
         Self(CreateBTreeFlags::TABLE)
     }
 
-    pub(crate) fn new_index() -> Self {
+    pub fn new_index() -> Self {
         Self(CreateBTreeFlags::INDEX)
     }
 
-    fn is_table(&self) -> bool {
+    pub fn is_table(&self) -> bool {
         (self.0 & CreateBTreeFlags::TABLE) != 0
     }
 
@@ -6632,7 +6304,7 @@ impl CreateBTreeFlags {
         (self.0 & CreateBTreeFlags::INDEX) != 0
     }
 
-    pub(crate) fn get_flags(&self) -> u8 {
+    pub fn get_flags(&self) -> u8 {
         self.0
     }
 }
@@ -6675,14 +6347,14 @@ pub(crate) mod ptrmap {
     use crate::{turso_assert_greater_than_or_equal, turso_soft_unreachable};
 
     // Constants
-    pub(super) const PTRMAP_ENTRY_SIZE: usize = 5;
+    pub const PTRMAP_ENTRY_SIZE: usize = 5;
     /// Page 1 is the schema page which contains the database header.
     /// Page 2 is the first pointer map page if the database has any pointer map pages.
-    pub(super) const FIRST_PTRMAP_PAGE_NO: u32 = 2;
+    pub const FIRST_PTRMAP_PAGE_NO: u32 = 2;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[repr(u8)]
-    pub(super) enum PtrmapType {
+    pub enum PtrmapType {
         RootPage = 1,
         FreePage = 2,
         Overflow1 = 3,
@@ -6691,7 +6363,7 @@ pub(crate) mod ptrmap {
     }
 
     impl PtrmapType {
-        fn from_u8(value: u8) -> Option<Self> {
+        pub fn from_u8(value: u8) -> Option<Self> {
             match value {
                 1 => Some(PtrmapType::RootPage),
                 2 => Some(PtrmapType::FreePage),
@@ -6705,8 +6377,8 @@ pub(crate) mod ptrmap {
 
     #[derive(Debug, Clone, Copy)]
     pub struct PtrmapEntry {
-        pub(super) entry_type: PtrmapType,
-        pub(super) parent_page_no: u32,
+        pub entry_type: PtrmapType,
+        pub parent_page_no: u32,
     }
 
     impl PtrmapEntry {
@@ -6723,7 +6395,7 @@ pub(crate) mod ptrmap {
             Ok(())
         }
 
-        pub(super) fn deserialize(buffer: &[u8]) -> Option<Self> {
+        pub fn deserialize(buffer: &[u8]) -> Option<Self> {
             if buffer.len() < PTRMAP_ENTRY_SIZE {
                 return None;
             }
@@ -6739,20 +6411,20 @@ pub(crate) mod ptrmap {
 
     /// Calculates how many database pages are mapped by a single pointer map page.
     /// This is based on the total page size, as ptrmap pages are filled with entries.
-    pub(super) fn entries_per_ptrmap_page(page_size: usize) -> usize {
+    pub fn entries_per_ptrmap_page(page_size: usize) -> usize {
         turso_assert_greater_than_or_equal!(page_size, PageSize::MIN as usize);
         page_size / PTRMAP_ENTRY_SIZE
     }
 
     /// Calculates the cycle length of pointer map pages
     /// The cycle length is the number of database pages that are mapped by a single pointer map page.
-    fn ptrmap_page_cycle_length(page_size: usize) -> usize {
+    pub fn ptrmap_page_cycle_length(page_size: usize) -> usize {
         turso_assert_greater_than_or_equal!(page_size, PageSize::MIN as usize);
         (page_size / PTRMAP_ENTRY_SIZE) + 1
     }
 
     /// Determines if a given page number `db_page_no` (1-indexed) is a pointer map page in a database with autovacuum enabled
-    pub(super) fn is_ptrmap_page(db_page_no: u32, page_size: usize) -> bool {
+    pub fn is_ptrmap_page(db_page_no: u32, page_size: usize) -> bool {
         //  The first page cannot be a ptrmap page because its for the schema
         if db_page_no == 1 {
             return false;
@@ -6765,10 +6437,7 @@ pub(crate) mod ptrmap {
 
     /// Calculates which pointer map page (1-indexed) contains the entry for `db_page_no_to_query` (1-indexed).
     /// `db_page_no_to_query` is the page whose ptrmap entry we are interested in.
-    pub(super) fn get_ptrmap_page_no_for_db_page(
-        db_page_no_to_query: u32,
-        page_size: usize,
-    ) -> u32 {
+    pub fn get_ptrmap_page_no_for_db_page(db_page_no_to_query: u32, page_size: usize) -> u32 {
         let group_size = ptrmap_page_cycle_length(page_size) as u32;
         if group_size == 0 {
             panic!("Page size too small, a ptrmap page cannot map any db pages.");
@@ -6782,7 +6451,7 @@ pub(crate) mod ptrmap {
 
     /// Calculates the byte offset of the entry for `db_page_no_to_query` (1-indexed)
     /// within its pointer map page (`ptrmap_page_no`, 1-indexed).
-    pub(super) fn get_ptrmap_offset_in_page(
+    pub fn get_ptrmap_offset_in_page(
         db_page_no_to_query: u32,
         ptrmap_page_no: u32,
         page_size: usize,
@@ -6817,17 +6486,6 @@ pub(crate) mod ptrmap {
     }
 }
 
-/// With `data_sync_retry` off, a failed fsync stops the process. After a
-/// failed fsync the kernel can drop the dirty pages that it did not write, so
-/// a later fsync that succeeds does not make them durable. An aborted fsync
-/// comes from `IO::cancel`, not from the kernel, so it does not stop the process.
-pub(crate) fn assert_sync_error_may_retry(data_sync_retry: bool, err: &LimboError) {
-    assert!(
-        data_sync_retry || matches!(err, LimboError::CompletionError(CompletionError::Aborted)),
-        "fsync error (data_sync_retry=off): {err:?}"
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use crate::sync::Arc;
@@ -6840,73 +6498,10 @@ mod tests {
     use crate::storage::page_cache::{PageCache, PageCacheKey};
     use crate::storage::wal::{Wal, WalFile, WalFileShared};
     use crate::util::IOExt;
+    use arc_swap::ArcSwapOption;
 
-    use super::{default_page1, CacheFlushState, Page, PageRef, Pager, SharedPagerState};
+    use super::{default_page1, CacheFlushState, CollectingState, Page, PageRef, Pager};
     use crate::{Buffer, Completion, CompletionError, LimboError};
-
-    /// `must_discard_on_rollback` and `is_clean_with_wal_frame_after` read each
-    /// field once. Their results must be the results of the separate checks
-    /// that the rollback scans of the page cache used before.
-    #[test]
-    fn rollback_page_checks_match_the_separate_page_checks() {
-        let committed_max_frame = 10;
-        for state in 0..(1u32 << 4) * 5 {
-            let page = Page::new(2);
-            let (flag_bits, tag_kind) = (state % 16, state / 16);
-            if flag_bits & 1 != 0 {
-                page.set_dirty();
-            }
-            if flag_bits & 2 != 0 {
-                page.set_locked();
-            }
-            if flag_bits & 4 != 0 {
-                page.set_loaded();
-            }
-            if flag_bits & 8 != 0 {
-                page.pin();
-            }
-            // set_dirty clears the WAL tag, so the tag is set after the flags.
-            match tag_kind {
-                0 => page.clear_wal_tag(),
-                1 => page.set_write_pending(),
-                2 => page.set_wal_tag(committed_max_frame - 1, 3),
-                3 => page.set_wal_tag(committed_max_frame, 3),
-                _ => page.set_wal_tag(committed_max_frame + 1, 3),
-            }
-            let expected = page.is_dirty()
-                || page.is_locked()
-                || !page.is_loaded()
-                || page.is_pinned()
-                || (page.has_wal_tag() && page.wal_tag_pair().0 > committed_max_frame);
-            assert_eq!(
-                page.must_discard_on_rollback(committed_max_frame),
-                expected,
-                "flag bits {flag_bits:#b}, tag kind {tag_kind}"
-            );
-            let expected_clean_after = !page.is_dirty()
-                && page.has_wal_tag()
-                && page.wal_tag_pair().0 > committed_max_frame;
-            assert_eq!(
-                page.is_clean_with_wal_frame_after(committed_max_frame),
-                expected_clean_after,
-                "flag bits {flag_bits:#b}, tag kind {tag_kind}"
-            );
-        }
-    }
-
-    #[test]
-    fn checkpoint_reset_does_not_reuse_failed_header_read() {
-        let pager = pager_with_cache_capacity(10, 2);
-        let completion =
-            Completion::new_read(Arc::new(Buffer::new_temporary(4096)), Box::new(|_| None));
-        completion.abort();
-        *pager.header_ref_state.write() = super::HeaderRefState::CreateHeader {
-            page: default_page1(None),
-            completion: Some(completion),
-        };
-        pager.reset_checkpoint_state();
-        pager.io.block(|| pager.with_header(|_| ())).unwrap();
-    }
 
     #[test]
     fn page_id_changes_keep_header_access_at_the_correct_offset() {
@@ -6951,7 +6546,7 @@ mod tests {
             buffer_pool.clone(),
         ));
 
-        let shared = Arc::new(SharedPagerState::new(Some(default_page1(None))));
+        let init_page_1 = Arc::new(ArcSwapOption::new(Some(default_page1(None))));
         let pager = Arc::new(
             Pager::new(
                 db_file,
@@ -6959,7 +6554,8 @@ mod tests {
                 io,
                 PageCache::new(cache_capacity),
                 buffer_pool,
-                shared,
+                Arc::new(crate::sync::Mutex::new(())),
+                init_page_1,
             )
             .unwrap(),
         );
@@ -7052,7 +6648,7 @@ mod tests {
             Completion::new_read(Arc::new(Buffer::new_temporary(4096)), Box::new(|_| None));
         completion.error(CompletionError::PageCodecError { page_idx: 2 });
         *pager.cacheflush_state.write() = CacheFlushState::WaitingForRead {
-            state: Box::default(),
+            state: CollectingState::default(),
             page_id: 2,
             page,
             completion,
@@ -7067,27 +6663,6 @@ mod tests {
             *pager.cacheflush_state.read(),
             CacheFlushState::Init
         ));
-    }
-
-    #[test]
-    fn allocate_new_page_zeros_buffer() {
-        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
-        let pool = BufferPool::begin_init(&io, 65536);
-        // Allocate and poison a page to dirty a pool slot
-        {
-            let page = super::allocate_new_page(2, &pool);
-            let inner = page.get();
-            let buf = inner.as_ptr();
-            buf.fill(0xAB);
-        }
-        // Allocate a new page and verify it is completely zeroed
-        let page = super::allocate_new_page(3, &pool);
-        let inner = page.get();
-        let buf = inner.as_ptr();
-        assert!(
-            buf.iter().all(|&b| b == 0),
-            "allocated new page buffer must be zeroed"
-        );
     }
 
     #[test]
@@ -7128,6 +6703,7 @@ mod ptrmap_tests {
     use crate::storage::pager::{default_page1, Pager};
     use crate::storage::sqlite3_ondisk::PageSize;
     use crate::storage::wal::{WalFile, WalFileShared};
+    use arc_swap::ArcSwapOption;
 
     pub fn run_until_done<T>(
         mut action: impl FnMut() -> IOResultOr<T>,
@@ -7168,14 +6744,15 @@ mod ptrmap_tests {
         ));
 
         // For new empty databases, init_page_1 must be Some(page) so allocate_page1() can be called
-        let shared = Arc::new(SharedPagerState::new(Some(default_page1(None))));
+        let init_page_1 = Arc::new(ArcSwapOption::new(Some(default_page1(None))));
         let pager = Pager::new(
             db_file,
             Some(wal),
             io,
             PageCache::new(sz as usize),
             buffer_pool,
-            shared,
+            Arc::new(Mutex::new(())),
+            init_page_1,
         )
         .unwrap();
         run_until_done(|| pager.allocate_page1(), &pager).unwrap();
@@ -7234,7 +6811,8 @@ mod ptrmap_tests {
             io,
             PageCache::new(4),
             buffer_pool,
-            Arc::new(SharedPagerState::new(Some(default_page1(None)))),
+            Arc::new(Mutex::new(())),
+            Arc::new(ArcSwapOption::new(Some(default_page1(None)))),
         )
         .unwrap();
 
@@ -7299,53 +6877,6 @@ mod ptrmap_tests {
             .unwrap();
         assert_eq!(entry.entry_type, PtrmapType::RootPage);
         assert_eq!(entry.parent_page_no, 0);
-    }
-
-    #[test]
-    fn freelist_reuse_at_ptrmap_boundary_does_not_create_ptrmap_page() {
-        let page_size = 4096;
-        // Pages 1..=821: header, ptrmap page 2 and 819 root pages. Page 822 is the next ptrmap page.
-        let pager = test_pager_setup(page_size, 819);
-        assert!(is_ptrmap_page(822, page_size as usize));
-        run_until_done(|| pager.free_page(None, 50), &pager).unwrap();
-
-        let page = run_until_done(|| pager.allocate_page(), &pager).unwrap();
-        assert_eq!(page.get().id(), 50);
-
-        let database_size = pager
-            .io
-            .block(|| pager.with_header(|header| header.database_size))
-            .unwrap()
-            .get();
-        assert_eq!(database_size, 821);
-        let max_dirty_page = pager.dirty_pages.read().max().unwrap();
-        assert!(
-            max_dirty_page <= database_size,
-            "dirty page {max_dirty_page} is beyond database_size {database_size}"
-        );
-
-        // When the file grows, the ptrmap page is created and the page after it is returned.
-        let page = run_until_done(|| pager.allocate_page(), &pager).unwrap();
-        assert_eq!(page.get().id(), 823);
-        assert!(pager.dirty_pages.read().contains(822));
-        let database_size = pager
-            .io
-            .block(|| pager.with_header(|header| header.database_size))
-            .unwrap()
-            .get();
-        assert_eq!(database_size, 823);
-    }
-
-    #[test]
-    fn database_full_at_ptrmap_boundary_does_not_create_ptrmap_page() {
-        let page_size = 4096;
-        // Pages 1..=821: header, ptrmap page 2 and 819 root pages. Page 822 is the next ptrmap page.
-        let pager = test_pager_setup(page_size, 819);
-        run_until_done(|| pager.set_max_page_count(822), &pager).unwrap();
-
-        let result = run_until_done(|| pager.allocate_page(), &pager);
-        assert!(matches!(result, Err(LimboError::DatabaseFull)));
-        assert!(!pager.dirty_pages.read().contains(822));
     }
 
     #[test]
@@ -7562,16 +7093,13 @@ mod ptrmap_tests {
 #[cfg(all(test, feature = "fs", host_shared_wal))]
 mod checkpoint_phase_tests {
     use super::*;
-    use crate::dialect::cannot_parse::DialectThatCannotParse;
     use crate::io::{PlatformIO, IO};
-    use crate::security::roles::SessionRole;
-    use crate::storage::pager::test_writes::commit_new_pages;
     use crate::storage::sqlite3_ondisk::DatabaseHeader;
     use crate::storage::wal::CheckpointMode;
     use crate::sync::atomic::Ordering;
     use crate::types::IOResult;
-    use crate::ConnectOpts;
     use crate::Database;
+    use crate::SqliteDialect;
 
     /// Returns an IO backend that supports shared WAL coordination on the host.
     /// On Windows the default `PlatformIO` (`WindowsIO`) lacks the byte-locking
@@ -7606,7 +7134,7 @@ mod checkpoint_phase_tests {
             crate::OpenFlags::default(),
             crate::DatabaseOpts::new().with_multiprocess_wal(true),
             None,
-            Arc::new(DialectThatCannotParse),
+            Arc::new(SqliteDialect),
         )
         .unwrap();
         (db, dir)
@@ -7624,11 +7152,16 @@ mod checkpoint_phase_tests {
     fn checkpoint_db_sync_completion_still_leaves_backfill_unpublished_until_proof_install() {
         let (db, dir) = open_checkpoint_test_database();
         let db_path = dir.path().join("test.db");
-        let conn = db
-            .connect(ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
+        let conn = db.connect().unwrap();
         conn.wal_auto_actions_disable();
-        commit_new_pages(&conn, 32);
+        conn.execute("create table test(id integer primary key, value blob)")
+            .unwrap();
+        conn.execute("begin immediate").unwrap();
+        for _ in 0..32 {
+            conn.execute("insert into test(value) values (randomblob(2048))")
+                .unwrap();
+        }
+        conn.execute("commit").unwrap();
         assert!(
             db.shared_wal
                 .read()
@@ -7703,49 +7236,5 @@ mod checkpoint_phase_tests {
             ),
             "resuming after the post-sync gap must install a valid durable backfill proof"
         );
-    }
-}
-
-/// Write transactions for unit tests that need WAL frames but cannot run SQL.
-#[cfg(test)]
-pub(crate) mod test_writes {
-    use crate::util::IOExt;
-    use crate::{Connection, Pager, SyncMode};
-
-    /// Grows the database by `count` pages in one committed write transaction
-    /// of `conn`. The transaction writes the new pages and page 1.
-    pub(crate) fn commit_new_pages(conn: &Connection, count: usize) {
-        commit_write_tx(conn, |pager| {
-            for _ in 0..count {
-                pager.io.block(|| pager.allocate_page()).unwrap();
-            }
-        });
-    }
-
-    /// Sets the user version in the database header in one committed write
-    /// transaction of `conn`. The transaction writes only page 1.
-    pub(crate) fn commit_user_version(conn: &Connection, user_version: i32) {
-        commit_write_tx(conn, |pager| {
-            pager
-                .io
-                .block(|| pager.with_header_mut(|header| header.user_version = user_version.into()))
-                .unwrap();
-        });
-    }
-
-    /// Commits one write transaction of `conn` in which `write` changes pages
-    /// through the pager.
-    pub(crate) fn commit_write_tx(conn: &Connection, write: impl FnOnce(&Pager)) {
-        let pager = conn.pager.load();
-        pager.begin_read_tx().unwrap();
-        pager
-            .io
-            .block(|| pager.begin_write_tx(conn.wal_auto_actions()))
-            .unwrap();
-        write(&pager);
-        pager
-            .io
-            .block(|| pager.commit_tx(conn, SyncMode::Full, true))
-            .unwrap();
     }
 }

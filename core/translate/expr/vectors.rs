@@ -25,7 +25,7 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
             }
             1
         }
-        Expr::Register { .. } | Expr::AggregateOfEnclosingQuery { .. } => 1,
+        Expr::Register(_) => 1,
         Expr::Case {
             base,
             when_then_pairs,
@@ -71,31 +71,12 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
         }
         Expr::DoublyQualified(..) => 1,
         Expr::Exists(_) => 1, // EXISTS returns a single boolean value (0 or 1)
-        // The typer already rejected a row where one value is needed, so the parts are not checked.
-        Expr::Typed(typed) => match typed.as_ref() {
-            ast::Typed::Row { args, .. } => args.len(),
-            _ => 1,
-        },
-        Expr::Unresolved(unresolved) => match unresolved.as_ref() {
-            ast::Unresolved::Row(args) => args.len(),
-            _ => 1,
-        },
-        Expr::FunctionCall { args, .. } | Expr::TypedCall { args, .. } => {
+        Expr::FunctionCall { args, .. } => {
             for arg in args.iter() {
                 let evs_arg = expr_vector_size(arg)?;
                 if evs_arg != 1 {
                     crate::bail_parse_error!("row value misused");
                 }
-            }
-            1
-        }
-        Expr::MergedColumn(columns) => {
-            // A merged USING column holds plain table columns, so it is never a row value.
-            for column in columns {
-                turso_assert!(
-                    expr_vector_size(column)? == 1,
-                    "a merged column must hold single values"
-                );
             }
             1
         }
@@ -146,7 +127,7 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
             }
             1
         }
-        Expr::Literal(_) | Expr::TypedConst { .. } => 1,
+        Expr::Literal(_) => 1,
         Expr::Name(_) => 1,
         Expr::NotNull(expr) => {
             let evs_expr = expr_vector_size(expr)?;
@@ -169,10 +150,10 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
             }
             1
         }
-        Expr::Parameter(_) => 1,
+        Expr::Variable(_) => 1,
         Expr::SubqueryResult { query_type, .. } => match query_type {
             SubqueryType::Exists { .. } => 1,
-            SubqueryType::In { .. } | SubqueryType::Array { .. } => 1,
+            SubqueryType::In { .. } => 1,
             SubqueryType::RowValue { num_regs, .. } => *num_regs,
         },
         Expr::Default => 1,

@@ -2,13 +2,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// A monotonic instant in time, backed by `std::time::Instant`.
-///
-/// A `u128` has an alignment of 16 bytes, which a struct that keeps an
-/// instant gets too: each prepared statement keeps an optional deadline, and
-/// its state had 14 bytes of padding. Packed to 8 bytes, the instant keeps
-/// the same value and the same order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(Rust, packed(8))]
 pub struct MonotonicInstant(u128);
 
 impl MonotonicInstant {
@@ -89,7 +83,7 @@ impl WallClockInstant {
         }
     }
 
-    fn checked_add_duration(&self, other: &Duration) -> Option<WallClockInstant> {
+    pub fn checked_add_duration(&self, other: &Duration) -> Option<WallClockInstant> {
         let mut secs = self.secs.checked_add_unsigned(other.as_secs())?;
         let mut micros = other.subsec_micros() + self.micros;
         if micros >= MICROS_PER_SEC {
@@ -99,7 +93,7 @@ impl WallClockInstant {
         Some(Self { secs, micros })
     }
 
-    fn checked_sub_duration(&self, other: &Duration) -> Option<WallClockInstant> {
+    pub fn checked_sub_duration(&self, other: &Duration) -> Option<WallClockInstant> {
         let mut secs = self.secs.checked_sub_unsigned(other.as_secs())?;
         let mut micros = self.micros as i32 - other.subsec_micros() as i32;
         if micros < 0 {
@@ -140,7 +134,6 @@ impl<T: chrono::TimeZone> From<chrono::DateTime<T>> for WallClockInstant {
     }
 }
 
-#[turso_macros::delegatable(module = crate::io::clock)]
 pub trait Clock {
     /// Monotonic time for timeout checking and elapsed time measurement.
     /// Cheap on real systems (reads TSC), controllable in simulation.

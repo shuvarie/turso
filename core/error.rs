@@ -2,209 +2,11 @@ use thiserror::Error;
 
 use crate::storage::page_cache::CacheError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConstraintKind {
-    PrimaryKey,
-    Unique,
-    ForeignKey,
-    NotNull,
-    Check,
-    /// A trigger's RAISE(ABORT | FAIL | ROLLBACK, ...).
-    Trigger,
-    /// A value whose type does not match a STRICT table's column type.
-    Datatype,
-    Other,
-}
-
-impl ConstraintKind {
-    pub(crate) fn sqlite_extended_result_code(self) -> usize {
-        match self {
-            Self::PrimaryKey => SQLITE_CONSTRAINT_PRIMARYKEY,
-            Self::Unique => SQLITE_CONSTRAINT_UNIQUE,
-            Self::ForeignKey => SQLITE_CONSTRAINT_FOREIGNKEY,
-            Self::NotNull => SQLITE_CONSTRAINT_NOTNULL,
-            Self::Check => SQLITE_CONSTRAINT_CHECK,
-            Self::Trigger => SQLITE_CONSTRAINT_TRIGGER,
-            Self::Datatype => SQLITE_CONSTRAINT_DATATYPE,
-            Self::Other => SQLITE_CONSTRAINT,
-        }
-    }
-}
-
-/// What a statement does for an error, as `Vdbe.errorAction` in SQLite.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorAction {
-    /// Roll back the statement, and the transaction in autocommit mode.
-    Abort,
-    /// Keep the changes that the statement made before the error.
-    Fail,
-    /// Roll back the transaction.
-    Rollback,
-}
-
-impl ErrorAction {
-    /// The action of an error that conflict resolution `resolve_type` raises.
-    /// As in SQLite, FAIL and ROLLBACK keep their action, and every other
-    /// one aborts: IGNORE and REPLACE only raise an error when they cannot
-    /// resolve the conflict.
-    pub(crate) const fn from_resolve_type(resolve_type: crate::ast::ResolveType) -> Self {
-        use crate::ast::ResolveType;
-        match resolve_type {
-            ResolveType::Fail => Self::Fail,
-            ResolveType::Rollback => Self::Rollback,
-            ResolveType::Abort | ResolveType::Ignore | ResolveType::Replace => Self::Abort,
-        }
-    }
-}
-
-impl std::fmt::Display for ErrorAction {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Abort => "ABORT",
-            Self::Fail => "FAIL",
-            Self::Rollback => "ROLLBACK",
-        })
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ConstraintViolation {
-    pub kind: ConstraintKind,
-    pub message: String,
-    pub table_name: Option<String>,
-    pub constraint_name: Option<String>,
-    pub index_name: Option<String>,
-    pub column_names: Vec<String>,
-    pub values: Vec<crate::Value>,
-    pub row_values: bool,
-    pub foreign_key: Option<ForeignKeyViolation>,
-    /// Whether the row that breaks the constraint was in the table before the
-    /// statement. In that case, the statement checked a new constraint or index
-    /// against the rows of the table.
-    pub existing_row: bool,
-    /// What the statement does for the violation: the conflict resolution of
-    /// the constraint when it is FAIL or ROLLBACK, else ABORT.
-    pub(crate) error_action: ErrorAction,
-}
-
-/// The side of a foreign key that a violation is on, with the table on the
-/// other side.
-#[derive(Debug, Clone)]
-pub enum ForeignKeyViolation {
-    /// A child row references a key that no row of `parent_table` has. The
-    /// table and columns of the violation are the child table and its
-    /// foreign key columns.
-    MissingParent { parent_table: String },
-    /// A DELETE or UPDATE of a parent row removes a key that rows of
-    /// `child_table` still reference. The table and columns of the violation
-    /// are the parent table and its key columns, and its values are the
-    /// removed key.
-    ReferencedParent {
-        child_table: String,
-        child_columns: Vec<String>,
-        /// Whether the RESTRICT setting of the key caused this violation
-        /// (SQLSTATE 23001 in PostgreSQL), rather than a counted NO ACTION
-        /// violation (SQLSTATE 23503).
-        restrict: bool,
-    },
-}
-
-impl ConstraintViolation {
-    pub fn new(kind: ConstraintKind, message: String) -> Self {
-        Self {
-            kind,
-            message,
-            table_name: None,
-            constraint_name: None,
-            index_name: None,
-            column_names: Vec::new(),
-            values: Vec::new(),
-            row_values: false,
-            foreign_key: None,
-            existing_row: false,
-            error_action: ErrorAction::Abort,
-        }
-    }
-}
-
-/// An error that code of a dialect raised, which the engine carries without
-/// change. `code` is an error code that the dialect defines.
-#[derive(Debug, Clone)]
-pub struct DialectError {
-    pub code: &'static str,
-    pub message: String,
-    /// More about the error, which a dialect may report apart from the
-    /// message, such as the objects that keep it from dropping something.
-    pub detail: Option<String>,
-    /// What the user can do about the error, which a dialect may report
-    /// apart from the message.
-    pub hint: Option<String>,
-}
-
-/// A text that is not a label of an enum type. `type_name` is the name of
-/// the type without quotes.
-#[derive(Debug, Clone)]
-pub struct InvalidEnumLabel {
-    pub type_name: String,
-    pub label: String,
-}
-
-/// A DROP that was refused because other objects depend on what it drops.
-#[derive(Debug, Clone)]
-pub struct DependentObjects {
-    /// What the statement drops, such as `table t` or `column c of table t`.
-    pub dropped: String,
-    /// One description of each dependent object, such as
-    /// `view v depends on table t`.
-    pub dependents: Vec<String>,
-}
-
-/// A sequence that `nextval` could not move, because it reached a bound.
-#[derive(Debug, Clone)]
-pub struct SequenceExhausted {
-    pub name: String,
-    pub ascending: bool,
-    /// The bound that the sequence reached.
-    pub limit: i64,
-}
-
-impl LimboError {
-    pub fn sequence_exhausted(name: String, ascending: bool, limit: i64) -> Self {
-        Self::SequenceExhausted(Box::new(SequenceExhausted {
-            name,
-            ascending,
-            limit,
-        }))
-    }
-}
-
-/// A DROP of one kind of object that named an object of another kind.
-#[derive(Debug, Clone)]
-pub struct WrongObjectType {
-    /// The name of the object.
-    pub name: String,
-    /// The kind of the object, such as `type`.
-    pub kind: &'static str,
-    /// The kind of object that the DROP expects, such as `domain`.
-    pub expected: &'static str,
-}
-
-/// A clause of a function call that only an aggregate or a window function
-/// takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AggregateClause {
-    Distinct,
-    WithinGroup,
-    OrderBy,
-    Filter,
-    Over,
-}
-
 #[derive(Debug, Clone, Error, miette::Diagnostic)]
 pub enum LimboError {
     #[error("Corrupt database: {0}")]
     Corrupt(String),
-    #[error("file is not a database")]
+    #[error("File is not a database")]
     NotADB,
     #[error("Internal error: {0}")]
     InternalError(String),
@@ -220,102 +22,21 @@ pub enum LimboError {
     CacheError(#[from] CacheError),
     #[error("database or disk is full")]
     DatabaseFull,
-    #[error(
-        "nextval: reached {} value of sequence \"{}\" ({})",
-        sequence_bound(&.0.ascending),
-        .0.name,
-        .0.limit
-    )]
-    SequenceExhausted(Box<SequenceExhausted>),
-    #[error("{0}")]
+    #[error("nextval: reached {} value of sequence \"{name}\"", sequence_bound(.ascending))]
+    SequenceExhausted { name: String, ascending: bool },
+    #[error("Parse error: {0}")]
     ParseError(String),
-    /// A statement names a table, a view or an index that does not exist, or
-    /// a table that its FROM clause does not have.
-    #[error("{0}")]
-    UndefinedTable(String),
-    #[error("sequence \"{name}\" does not exist")]
-    UndefinedSequence { name: String },
-    /// A statement names a column that its table does not have. The message
-    /// is the one that SQLite gives.
-    #[error("{0}")]
-    UndefinedColumn(String),
-    #[error("{0}")]
-    UndefinedFunction(String),
-    /// An expression reads a parameter in a place that has none.
-    #[error("there is no parameter ${0}")]
-    UndefinedParameter(u32),
-    /// A name refers to a database, or to a namespace of one, that the
-    /// connection does not have.
-    #[error("no such database: {name}")]
-    UndefinedDatabase { name: String },
-    #[error("No such index: {name}")]
-    UndefinedIndex { name: String },
-    /// A column name without its table, or a name in ORDER BY, can mean more
-    /// than one column.
-    #[error("{0}")]
-    AmbiguousColumn(String),
-    /// A statement creates a table, a view, an index or a sequence whose name
-    /// another one has.
-    #[error("{0}")]
-    DuplicateTable(String),
-    #[error("{0}")]
-    DuplicateColumn(String),
-    #[error("{0}")]
-    DuplicateSchema(String),
-    /// A statement creates an object that exists and that is none of the
-    /// other duplicates, such as a type, an enum label or a trigger.
-    #[error("{0}")]
-    DuplicateObject(String),
-    /// The search path has no namespace to create an object in.
-    #[error("no schema has been selected to create in")]
-    NoSchemaToCreateIn,
-    /// An aggregate function in a place that cannot have one.
-    #[error("{0}")]
-    MisusedAggregate(String),
-    /// A window function in a place that cannot have one.
-    #[error("{0}")]
-    MisusedWindowFunction(String),
-    /// A clause refers to a column that exists, but not for that clause, such
-    /// as ORDER BY with a position after the last result column.
-    #[error("{0}")]
-    InvalidColumnReference(String),
-    /// No cast between two types exists.
-    #[error("{0}")]
-    UndefinedCast(String),
-    /// A text that is not valid JSON.
-    #[error("malformed JSON")]
-    MalformedJson,
-    /// A statement uses something the engine does not support, such as a
-    /// feature in a place where the engine cannot run it.
-    #[error("{0}")]
-    NotSupported(String),
-    /// A call gives function `name` a clause that a function of its type
-    /// does not take, such as ORDER BY to a function that is not an
-    /// aggregate. The message is the one that SQLite gives.
-    #[error("{}", invalid_function_type_message(.name, .clause))]
-    InvalidFunctionType {
-        name: String,
-        clause: AggregateClause,
-    },
     /// Boxed: the parser error is ~96 bytes inline and would dominate
     /// `LimboError`'s size, which rides in every hot-path `Result`.
     #[error(transparent)]
     #[diagnostic(transparent)]
-    LexerError(#[from] Box<crate::ast::error::Error>),
+    LexerError(#[from] Box<turso_parser::error::Error>),
     #[error("Conversion error: {0}")]
     ConversionError(String),
     #[error("Env variable error: {0}")]
     EnvVarError(#[from] std::env::VarError),
-    #[error("{0}")]
+    #[error("Transaction error: {0}")]
     TxError(String),
-    /// ROLLBACK TO or RELEASE names a savepoint that does not exist. Like
-    /// `TxError`, it does not roll back the transaction.
-    #[error("no such savepoint: {name}")]
-    UndefinedSavepoint { name: String },
-    #[error("cannot {op} - no transaction is active")]
-    NoActiveTransaction { op: &'static str },
-    #[error("cannot start a transaction within a transaction")]
-    TransactionAlreadyActive,
     #[error(transparent)]
     CompletionError(#[from] CompletionError),
     #[error("Locking error: {0}")]
@@ -326,9 +47,6 @@ pub enum LimboError {
     ParseFloatError(#[from] std::num::ParseFloatError),
     #[error("Parse error: {0}")]
     InvalidDate(String),
-    /// A date or time field is out of range, such as `2024-02-30`.
-    #[error("Parse error: {0}")]
-    DatetimeFieldOverflow(String),
     #[error("Parse error: {0}")]
     InvalidTime(String),
     #[error("Modifier parsing error: {0}")]
@@ -337,69 +55,22 @@ pub enum LimboError {
     InvalidArgument(String),
     #[error("Invalid formatter supplied: {0}")]
     InvalidFormatter(String),
-    /// The current role may not do what the statement needs.
-    #[error("{0}")]
-    PermissionDenied(Box<crate::security::permission::PermissionDenied>),
     #[error("{0}")]
     Constraint(String),
-    /// A value has the wrong type for where it is used, such as a non-integer
-    /// value for an INTEGER PRIMARY KEY or a LIMIT. This is SQLITE_MISMATCH,
-    /// not a constraint violation, so a statement's conflict clause (such as
-    /// OR ROLLBACK or OR FAIL) does not apply to it.
-    #[error("datatype mismatch")]
-    DatatypeMismatch,
-    #[error("{}", .0.message)]
-    ConstraintViolation(Box<ConstraintViolation>),
     #[error("{0}")]
-    /// A foreign key violation, raised with the message only. As every foreign
-    /// key violation, it aborts the statement.
+    /// We need to specify for ROLLBACK|FAIL resolve types when to roll the tx back
+    /// so instead of matching on the string, we introduce a specific ForeignKeyConstraint error
     ForeignKeyConstraint(String),
-    /// A RAISE(ABORT | FAIL | ROLLBACK) error, with the action that it gives.
-    /// See [LimboError::error_action].
     #[error("{1}")]
-    Raise(ErrorAction, Box<LimboError>),
+    Raise(turso_parser::ast::ResolveType, String),
     #[error("RaiseIgnore")]
     RaiseIgnore,
     #[error("Extension error: {0}")]
     ExtensionError(String),
     #[error("integer overflow")]
     IntegerOverflow,
-    #[error("division by zero")]
-    DivisionByZero,
-    #[error("invalid input syntax for type numeric: \"{0}\"")]
-    InvalidTextRepresentation(String),
-    /// A text that is not a label of an enum type.
-    #[error("invalid input value for enum {}: \"{}\"", crate::util::quote_identifier(&.0.type_name), .0.label)]
-    InvalidEnumLabel(Box<InvalidEnumLabel>),
-    /// A number does not fit its type, such as a numeric with too many digits.
-    #[error("{0}")]
-    NumberOutOfRange(String),
     #[error("string or blob too big")]
     TooBig,
-    /// Arrays whose shapes do not fit: SQLSTATE 2202E in PostgreSQL.
-    #[error("{0}")]
-    ArrayShape(String),
-    /// A NULL array given to array_agg of arrays: SQLSTATE 22004 in PostgreSQL.
-    #[error("cannot accumulate null arrays")]
-    ArrayNullInput,
-    /// A function that takes only an array of one dimension, given another: SQLSTATE 22000.
-    #[error("{0}")]
-    ArrayOperand(String),
-    /// A function that does not search or change an array of more than one dimension: 0A000.
-    #[error("{0}")]
-    ArrayDimensionsUnsupported(String),
-    /// An array would have more dimensions than arrays can have: SQLSTATE 54000 in PostgreSQL.
-    #[error("number of array dimensions ({dimensions}) exceeds the maximum allowed ({maximum})")]
-    ArrayTooManyDimensions { dimensions: u32, maximum: u32 },
-    /// A text that is not the text of an array.
-    #[error("malformed array literal: \"{0}\"")]
-    MalformedArrayLiteral(String),
-    /// A dimension of an array that is longer than an array can be: SQLSTATE 54000.
-    #[error("array size exceeds the maximum allowed (134217727)")]
-    ArraySizeTooLarge,
-    /// An array has a bound that does not fit its 32-bit subscripts.
-    #[error("array {which} bound is too large: {bound}")]
-    ArrayBoundTooLarge { which: &'static str, bound: i64 },
     #[error("database table is locked")]
     TableLocked,
     #[error("attempt to write a readonly database")]
@@ -458,29 +129,6 @@ pub enum LimboError {
     UnsupportedEncoding(String),
     #[error("Out of memory")]
     OutOfMemory,
-    /// An error that code of a dialect raised, for example one of its
-    /// functions. Boxed, so that it does not make every `LimboError` larger.
-    #[error("{}", .0.message)]
-    Dialect(Box<DialectError>),
-    #[error("cannot drop {} because other objects depend on it: {}", .0.dropped, .0.dependents.join(", "))]
-    DependentObjects(Box<DependentObjects>),
-    /// A statement named an object that does not exist. `kind` is the kind
-    /// of object the statement expects, such as `type` or `domain`.
-    #[error("no such {kind}: {name}")]
-    UndefinedObject { kind: &'static str, name: String },
-    /// A DROP of one kind of object, such as `domain`, named an object of
-    /// another kind, such as `type`.
-    #[error("{} is a {}, not a {}. Use DROP {} instead", .0.name, .0.kind, .0.expected, .0.kind.to_ascii_uppercase())]
-    WrongObjectType(Box<WrongObjectType>),
-}
-
-impl LimboError {
-    pub fn dependent_objects(dropped: String, dependents: Vec<String>) -> Self {
-        Self::DependentObjects(Box::new(DependentObjects {
-            dropped,
-            dependents,
-        }))
-    }
 }
 
 /// `?` in functions returning boxed errors (see `InsnResult`) composes
@@ -498,7 +146,7 @@ macro_rules! boxed_from {
 }
 boxed_from!(crate::alloc::TryReserveError);
 boxed_from!(std::collections::TryReserveError);
-boxed_from!(crate::ast::error::Error);
+boxed_from!(turso_parser::error::Error);
 boxed_from!(CompletionError);
 boxed_from!(CacheError);
 boxed_from!(bumpalo::AllocErr);
@@ -510,8 +158,8 @@ impl From<Box<LimboError>> for LimboError {
     }
 }
 
-impl From<crate::ast::error::Error> for LimboError {
-    fn from(err: crate::ast::error::Error) -> Self {
+impl From<turso_parser::error::Error> for LimboError {
+    fn from(err: turso_parser::error::Error) -> Self {
         LimboError::LexerError(Box::new(err))
     }
 }
@@ -521,48 +169,20 @@ impl LimboError {
     /// shell appends after a runtime error message ("... (19)").
     pub fn sqlite_result_code(&self) -> i32 {
         match self {
-            Self::ForeignKeyConstraint(_) | Self::Raise(..) => 19,
-            error if error.is_constraint_failure() => 19,
+            Self::Constraint(_) | Self::ForeignKeyConstraint(_) | Self::Raise(..) => 19,
             Self::Busy | Self::BusySnapshot | Self::StatementsInProgress(_) => 5,
             Self::TableLocked => 6,
             Self::ReadOnly => 8,
             Self::Interrupt => 9,
             Self::Corrupt(_) => 11,
-            Self::DatabaseFull | Self::SequenceExhausted(_) => 13,
-            Self::CompletionError(CompletionError::IOError(_, "open")) => 14,
+            Self::DatabaseFull | Self::SequenceExhausted { .. } => 13,
             Self::SchemaUpdated | Self::SchemaConflict => 17,
             Self::TooBig => 18,
-            Self::DatatypeMismatch => 20,
-            Self::PermissionDenied(_) => 23,
             Self::NotADB => 26,
             Self::BlobHandleExpired => 4,
             _ => 1,
         }
     }
-
-    /// The extended SQLite result code for this error, e.g. what
-    /// sqlite3_extended_errcode reports. Only constraint violations of a
-    /// known kind have a code more specific than the primary one.
-    pub fn sqlite_extended_result_code(&self) -> i32 {
-        let code = match self {
-            Self::ConstraintViolation(violation) => violation.kind.sqlite_extended_result_code(),
-            Self::ForeignKeyConstraint(_) => SQLITE_CONSTRAINT_FOREIGNKEY,
-            Self::Raise(_, error) => return error.sqlite_extended_result_code(),
-            _ => return self.sqlite_result_code(),
-        };
-        code as i32
-    }
-}
-
-fn invalid_function_type_message(name: &str, clause: &AggregateClause) -> String {
-    let clause = match clause {
-        AggregateClause::Distinct => "DISTINCT",
-        AggregateClause::WithinGroup => "WITHIN GROUP",
-        AggregateClause::OrderBy => "ORDER BY",
-        AggregateClause::Filter => "FILTER",
-        AggregateClause::Over => return format!("{name}() may not be used as a window function"),
-    };
-    format!("{clause} may not be used with non-aggregate {name}()")
 }
 
 fn sequence_bound(ascending: &bool) -> &'static str {
@@ -685,35 +305,8 @@ pub(crate) const fn cold_return<T>(v: T) -> T {
 #[macro_export]
 macro_rules! bail_parse_error {
     ($($arg:tt)*) => {
-        $crate::error::bail_error!(ParseError, $($arg)*)
+        return $crate::error::cold_return(Err($crate::error::LimboError::ParseError(format!($($arg)*)).into()))
     };
-}
-
-/// Returns an error of a variant of [LimboError] that holds only a message:
-/// `bail_error!(UndefinedTable, "no such table: {name}")`.
-macro_rules! bail_error {
-    ($variant:ident, $($arg:tt)*) => {
-        return $crate::error::cold_return(Err($crate::error::error_with_message(
-            $crate::LimboError::$variant,
-            format_args!($($arg)*),
-        ).into()))
-    };
-}
-pub(crate) use bail_error;
-
-/// Builds the error for [bail_error!]. The message is formatted here, out of
-/// line, so that the many functions that can fail with such an error do not
-/// each hold the formatting temporaries in their stack frames. This matters
-/// for the functions that translate expressions, which recurse once per level
-/// of an expression.
-#[doc(hidden)]
-#[cold]
-#[inline(never)]
-pub(crate) fn error_with_message(
-    variant: fn(String) -> LimboError,
-    message: std::fmt::Arguments<'_>,
-) -> LimboError {
-    variant(std::fmt::format(message))
 }
 
 #[macro_export]
@@ -766,186 +359,19 @@ impl From<turso_ext::ResultCode> for LimboError {
 }
 
 pub const SQLITE_ERROR: usize = 1;
-const SQLITE_CONSTRAINT: usize = 19;
-pub(crate) const SQLITE_CONSTRAINT_CHECK: usize = SQLITE_CONSTRAINT | (1 << 8);
-pub(crate) const SQLITE_CONSTRAINT_PRIMARYKEY: usize = SQLITE_CONSTRAINT | (6 << 8);
-pub(crate) const SQLITE_CONSTRAINT_FOREIGNKEY: usize = SQLITE_CONSTRAINT | (3 << 8);
-pub(crate) const SQLITE_CONSTRAINT_NOTNULL: usize = SQLITE_CONSTRAINT | (5 << 8);
-pub(crate) const SQLITE_CONSTRAINT_TRIGGER: usize = SQLITE_CONSTRAINT | (7 << 8);
-const SQLITE_CONSTRAINT_DATATYPE: usize = SQLITE_CONSTRAINT | (12 << 8);
-pub(crate) const SQLITE_FULL: usize = 13; // we want this in autoincrement - incase if user inserts max allowed int
+pub const SQLITE_CONSTRAINT: usize = 19;
+pub const SQLITE_CONSTRAINT_CHECK: usize = SQLITE_CONSTRAINT | (1 << 8);
+pub const SQLITE_CONSTRAINT_PRIMARYKEY: usize = SQLITE_CONSTRAINT | (6 << 8);
+#[allow(dead_code)]
+pub const SQLITE_CONSTRAINT_FOREIGNKEY: usize = SQLITE_CONSTRAINT | (3 << 8);
+pub const SQLITE_CONSTRAINT_NOTNULL: usize = SQLITE_CONSTRAINT | (5 << 8);
+pub const SQLITE_CONSTRAINT_TRIGGER: usize = SQLITE_CONSTRAINT | (7 << 8);
+pub const SQLITE_FULL: usize = 13; // we want this in autoincrement - incase if user inserts max allowed int
 pub const SQLITE_CONSTRAINT_UNIQUE: usize = 2067;
-
 // Standard SQLite error code; kept for documentation and potential
 // reuse. The sequence inner-tx wrap used to emit Insn::Halt with this
 // code, but halt()'s constraint catch-all mis-wrapped it; Busy is now
 // returned directly via Err(LimboError::Busy) from
 // op_sequence_commit_inner_tx.
 #[allow(dead_code)]
-const SQLITE_BUSY: usize = 5;
-
-impl LimboError {
-    pub fn into_sqlite_error(self) -> Self {
-        match self {
-            Self::ConstraintViolation(violation) => {
-                if violation.kind == ConstraintKind::ForeignKey {
-                    Self::ForeignKeyConstraint(violation.message)
-                } else {
-                    Self::Constraint(violation.message)
-                }
-            }
-            error => error,
-        }
-    }
-
-    pub(crate) fn into_structured_constraint(self) -> Self {
-        match self {
-            Self::Constraint(message) => Self::ConstraintViolation(Box::new(
-                ConstraintViolation::new(ConstraintKind::Other, message),
-            )),
-            Self::ForeignKeyConstraint(message) => Self::ConstraintViolation(Box::new(
-                ConstraintViolation::new(ConstraintKind::ForeignKey, message),
-            )),
-            error => error,
-        }
-    }
-
-    /// Whether the error is a failed constraint or a value that a type
-    /// refuses. Such an error has the result code SQLITE_CONSTRAINT. What the
-    /// statement does for it is [Self::error_action].
-    pub fn is_constraint_failure(&self) -> bool {
-        matches!(
-            self,
-            Self::Constraint(_)
-                | Self::ConstraintViolation(_)
-                | Self::InvalidTextRepresentation(_)
-                | Self::NumberOutOfRange(_)
-                | Self::DivisionByZero
-        )
-    }
-
-    /// What the statement does for the error, as `Vdbe.errorAction` in
-    /// SQLite: the action of a RAISE error or of a failed constraint, and
-    /// ABORT for every other error. So the conflict clause of the statement
-    /// does not apply to the other errors, such as a value that a STRICT
-    /// column refuses.
-    pub(crate) fn error_action(&self) -> ErrorAction {
-        match self {
-            Self::Raise(action, _) => *action,
-            Self::ConstraintViolation(violation) => violation.error_action,
-            _ => ErrorAction::Abort,
-        }
-    }
-
-    /// Whether the error is a `ParseError`, or has one of the types that core
-    /// returned as a `ParseError` before the type existed. Code that handles
-    /// every statement that core refuses to compile calls this method, so
-    /// that it handles the same errors when one of them gets its own type.
-    /// The match has no wildcard: a new error type must choose a side.
-    pub fn is_parse_error(&self) -> bool {
-        match self {
-            Self::ParseError(..)
-            | Self::UndefinedTable(..)
-            | Self::UndefinedSequence { .. }
-            | Self::UndefinedColumn(..)
-            | Self::UndefinedFunction(..)
-            | Self::UndefinedParameter(..)
-            | Self::UndefinedCast(..)
-            | Self::DuplicateTable(..)
-            | Self::DuplicateColumn(..)
-            | Self::DuplicateSchema(..)
-            | Self::DuplicateObject(..)
-            | Self::NoSchemaToCreateIn
-            | Self::MalformedJson
-            | Self::AmbiguousColumn(..)
-            | Self::MisusedAggregate(..)
-            | Self::MisusedWindowFunction(..)
-            | Self::InvalidColumnReference(..) => true,
-            Self::Corrupt(..)
-            | Self::NotADB
-            | Self::InternalError(..)
-            | Self::IoBackendUnavailable(..)
-            | Self::SqlError(..)
-            | Self::CacheError(..)
-            | Self::DatabaseFull
-            | Self::SequenceExhausted(..)
-            | Self::UndefinedDatabase { .. }
-            | Self::UndefinedIndex { .. }
-            | Self::NotSupported(..)
-            | Self::InvalidFunctionType { .. }
-            | Self::LexerError(..)
-            | Self::ConversionError(..)
-            | Self::EnvVarError(..)
-            | Self::TxError(..)
-            | Self::UndefinedSavepoint { .. }
-            | Self::NoActiveTransaction { .. }
-            | Self::TransactionAlreadyActive
-            | Self::CompletionError(..)
-            | Self::LockingError(..)
-            | Self::ParseIntError(..)
-            | Self::ParseFloatError(..)
-            | Self::InvalidDate(..)
-            | Self::DatetimeFieldOverflow(..)
-            | Self::InvalidTime(..)
-            | Self::InvalidModifier(..)
-            | Self::InvalidArgument(..)
-            | Self::InvalidFormatter(..)
-            | Self::PermissionDenied(..)
-            | Self::Constraint(..)
-            | Self::DatatypeMismatch
-            | Self::ConstraintViolation(..)
-            | Self::ForeignKeyConstraint(..)
-            | Self::Raise(..)
-            | Self::RaiseIgnore
-            | Self::ExtensionError(..)
-            | Self::IntegerOverflow
-            | Self::DivisionByZero
-            | Self::InvalidTextRepresentation(..)
-            | Self::InvalidEnumLabel(..)
-            | Self::NumberOutOfRange(..)
-            | Self::TooBig
-            | Self::ArrayShape(..)
-            | Self::ArrayNullInput
-            | Self::ArrayOperand(..)
-            | Self::ArrayDimensionsUnsupported(..)
-            | Self::ArrayTooManyDimensions { .. }
-            | Self::MalformedArrayLiteral(..)
-            | Self::ArraySizeTooLarge
-            | Self::ArrayBoundTooLarge { .. }
-            | Self::TableLocked
-            | Self::ReadOnly
-            | Self::Busy
-            | Self::StatementsInProgress(..)
-            | Self::Interrupt
-            | Self::BusySnapshot
-            | Self::Conflict(..)
-            | Self::SchemaUpdated
-            | Self::SchemaConflict
-            | Self::Page1NotAlloc
-            | Self::TxTerminated
-            | Self::WriteWriteConflict
-            | Self::CommitDependencyAborted
-            | Self::NoSuchTransactionID(..)
-            | Self::NullValue
-            | Self::InvalidColumnType
-            | Self::InvalidBlobSize(..)
-            | Self::BlobHandleExpired
-            | Self::PlanningError(..)
-            | Self::CheckpointFailed(..)
-            | Self::UnsupportedEncoding(..)
-            | Self::OutOfMemory
-            | Self::Dialect(..)
-            | Self::DependentObjects(..)
-            | Self::UndefinedObject { .. }
-            | Self::WrongObjectType(..) => false,
-        }
-    }
-
-    pub(crate) fn is_foreign_key_constraint(&self) -> bool {
-        match self {
-            Self::ForeignKeyConstraint(_) => true,
-            Self::ConstraintViolation(violation) => violation.kind == ConstraintKind::ForeignKey,
-            _ => false,
-        }
-    }
-}
+pub const SQLITE_BUSY: usize = 5;

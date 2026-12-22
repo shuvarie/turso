@@ -1,5 +1,3 @@
-use crate::ast;
-use crate::namespace::NamespaceId;
 use crate::schema::Schema;
 use crate::storage::btree::BTreeCursor;
 use crate::storage::btree::CursorTrait;
@@ -7,7 +5,7 @@ use crate::storage::pager::Pager;
 use crate::sync::Arc;
 use crate::sync::RwLock;
 use crate::util::IOExt;
-use crate::vtab::{column_definition, InternalVirtualTable, InternalVirtualTableCursor};
+use crate::vtab::{InternalVirtualTable, InternalVirtualTableCursor};
 use crate::{Connection, Result, Value};
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
@@ -33,15 +31,8 @@ impl InternalVirtualTable for BtreeDumpTable {
         "btree_dump".to_string()
     }
 
-    fn columns(&self) -> Vec<ast::ColumnDefinition> {
-        vec![
-            column_definition("record", "BLOB"),
-            column_definition("name", "TEXT HIDDEN"),
-        ]
-    }
-
-    fn superuser_only(&self) -> bool {
-        true
+    fn sql(&self) -> String {
+        "CREATE TABLE btree_dump(record BLOB, name TEXT HIDDEN)".to_string()
     }
 
     fn open(&self, conn: Arc<Connection>) -> Result<Arc<RwLock<dyn InternalVirtualTableCursor>>> {
@@ -99,7 +90,7 @@ impl InternalVirtualTable for BtreeDumpTable {
     }
 }
 
-struct BtreeDumpCursor {
+pub struct BtreeDumpCursor {
     pager: Arc<Pager>,
     schema: Arc<Schema>,
     cursor: Option<BTreeCursor>,
@@ -120,11 +111,16 @@ impl BtreeDumpCursor {
 
     /// Look up the root page for a given name (index first, then table).
     fn find_root_page(&self, name: &str) -> Option<i64> {
-        if let Some(index) = self.schema.get_index_by_name(NamespaceId::ROOT, name) {
-            return Some(index.root_page);
+        // Search indexes first (indexes are stored by table name, so iterate all)
+        for indexes in self.schema.indexes.values() {
+            for index in indexes {
+                if index.name.eq_ignore_ascii_case(name) {
+                    return Some(index.root_page);
+                }
+            }
         }
         // Then search tables
-        if let Some(table) = self.schema.get_table(NamespaceId::ROOT, name) {
+        if let Some(table) = self.schema.get_table(name) {
             return table.get_root_page().ok();
         }
         None

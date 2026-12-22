@@ -7,22 +7,17 @@ use std::{
     time::Duration,
 };
 
-use crate::ast::{fmt::WriteSql, Cmd};
 use tracing::{instrument, Level};
+use turso_parser::ast::{fmt::ToTokens, Cmd};
 
-use crate::alloc::{DynBox, TursoIteratorExt};
+use crate::{alloc::TursoIteratorExt, connection::PrepareOptions};
 use crate::{
     busy::BusyHandlerState,
     parameters,
-    schema::{Table, Trigger},
+    schema::Trigger,
     stats::{refresh_analyze_stats_nonblock, RefreshAnalyzeStatsState},
-    translate::{
-        self,
-        display::PlanContext,
-        emitter::TransactionMode,
-        plan::{BitSet, NameSource, Plan, TableReferences},
-    },
-    turso_assert, turso_soft_unreachable,
+    translate::{self, display::PlanContext, emitter::TransactionMode, plan::BitSet},
+    turso_assert,
     vdbe::{
         self,
         explain::{
@@ -38,15 +33,6 @@ use crate::{
 type ProgramExecutionState = vdbe::ProgramExecutionState;
 type Row = vdbe::Row;
 type StepResult = vdbe::StepResult;
-
-/// Which parser reads the SQL text of a statement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SqlText {
-    /// The parser of the dialect of the database.
-    Dialect,
-    /// The SQLite parser: the text is the engine's own, in SQLite syntax.
-    Engine,
-}
 
 /// Classifies how a [`Statement`] participates in connection-level lifecycle
 /// and active-statement accounting.
@@ -67,31 +53,11 @@ pub(crate) enum SqlText {
 /// already compiled into a parent statement and entered through `OP_Program`,
 /// such as trigger or foreign-key actions. This is not separately prepared SQL;
 /// it is embedded child bytecode execution inside the parent statement.
-///
-/// Use [`StatementOrigin::EngineMetadataRead`] when the engine reads its own
-/// tables, such as the roles table or `sqlite_stat1`, to load the schema.
-/// Such a statement is a top-level statement like a root statement, so it
-/// runs in its own read transaction, but its names are looked up like in a
-/// helper statement: in every database, whatever the search path says.
-///
-/// A statement in normal mode makes its registers and cursor slots in
-/// `Statement::prepare_step`, which its first step goes through. Only a
-/// [`StatementOrigin::Subprogram`] makes them at the prepare, because its
-/// steps go through `Statement::step_subprogram` and not `prepare_step`.
-/// `Statement::new_with_origin` names each origin, so a new origin does not
-/// compile before it chooses. An origin whose steps do not go through
-/// `prepare_step` must make them at the prepare: else its first step panics
-/// on an index out of the registers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StatementOrigin {
     Root,
     InternalHelper,
     Subprogram,
-    EngineMetadataRead,
-    /// A schema write of the engine's own, such as a frontend creating its
-    /// internal tables at open: engine SQL semantics like
-    /// [`StatementOrigin::EngineMetadataRead`], run as a top-level statement.
-    EngineSchemaWrite,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,34 +66,13 @@ pub enum StatementStatusCounter {
     Sort,
     VmStep,
     Reprepare,
-    Run,
     RowsRead,
     RowsWritten,
 }
 
 impl StatementOrigin {
-    /// Whether the engine made the statement: a helper statement, a read of
-    /// the engine's own metadata or a schema write of the engine. Such a
-    /// statement is SQLite text, and it reads and writes the stored table
-    /// of a table with an overlay.
-    pub(crate) const fn is_engine(self) -> bool {
-        matches!(
-            self,
-            Self::InternalHelper | Self::EngineMetadataRead | Self::EngineSchemaWrite
-        )
-    }
-
     pub(crate) const fn needs_nested_guard(self) -> bool {
         matches!(self, Self::InternalHelper)
-    }
-
-    /// Whether the statement counts toward
-    /// `Connection::n_active_root_statements`.
-    const fn is_top_level(self) -> bool {
-        matches!(
-            self,
-            Self::Root | Self::EngineMetadataRead | Self::EngineSchemaWrite
-        )
     }
 }
 
@@ -149,11 +94,7 @@ impl StatementOrigin {
 /// (`"INTEGER"`, `"TEXT"`, `"REAL"`). For a typed expression — CAST, rowid,
 /// or anything else SQLite's affinity rules can pin down — it's the
 /// inferred primitive. In both cases `array_dimensions` is `0`, `base_type`
-/// is `None`, and `kind` is [`ColumnTypeKind::Builtin`]. An expression whose
-/// type is a custom type (`CAST(x AS cents)`, `coalesce(cents_col, 0)`, a
-/// function declared to return one) is reported exactly like a column of
-/// that type: `declared_name` is the type's name, `base_type` the primitive
-/// it is stored as, and `kind` its kind. When none of these paths
+/// is `None`, and `kind` is [`ColumnTypeKind::Builtin`]. When neither path
 /// produces a usable primitive (binary arithmetic that SQLite refuses to
 /// propagate through, BLOB literals, NULL literals, function calls without
 /// declared return affinity), `get_column_type_info` returns `Ok(None)`
@@ -168,7 +109,7 @@ impl StatementOrigin {
 pub struct ColumnTypeInfo {
     /// The declared type name as written in CREATE TABLE — e.g. `"INTEGER"`,
     /// `"VARCHAR"`, or the name of a `CREATE TYPE` / `CREATE DOMAIN` such as
-    /// `"cents"`. `get_column_decltype` returns it with the type's parameters.
+    /// `"cents"`. This is the same string `get_column_decltype` returns.
     pub declared_name: String,
     /// Array dimensionality: `0` for scalar columns, `1` for `INTEGER[]`,
     /// `2` for `TEXT[][]`, etc.
@@ -182,9 +123,6 @@ pub struct ColumnTypeInfo {
     /// from "the user wrote `cents`, which happens to be INTEGER underneath"
     /// (base_type: `Some("INTEGER")`).
     pub base_type: Option<String>,
-    /// How the type writes a value as text (`Type::output`), followed through
-    /// a domain to the type it is based on.
-    pub output: Option<crate::types::TextOutput>,
     /// Classification of the declared type. Distinguishes `BUILTIN` (the
     /// declared name is a primitive) from the four `CREATE TYPE`/`CREATE
     /// DOMAIN` flavours.
@@ -196,9 +134,6 @@ pub struct ColumnTypeInfo {
     /// than raw bytes. The `kind` field carries that distinction directly
     /// without forcing the caller to re-query the schema.
     pub kind: ColumnTypeKind,
-    /// The type that the dialect assigned to the column, such as a pg_type
-    /// oid and type modifier. `None` when the dialect assigned none.
-    pub dialect_type: Option<crate::ast::DialectType>,
 }
 
 /// Classification of a result column's declared type.
@@ -212,9 +147,11 @@ pub enum ColumnTypeKind {
     /// A SQLite-style primitive type: `INTEGER`, `TEXT`, `REAL`, `BLOB`,
     /// `NUMERIC`, `ANY`. The declared name is itself the primitive.
     Builtin,
-    /// A registered type such as `uuid`, `boolean` or `numeric`, or a type
-    /// defined with `CREATE TYPE name AS ENUM (...)`. Has an underlying
-    /// primitive (see `base_type`) and an encode pipeline.
+    /// A user- or built-in custom type defined with
+    /// `CREATE TYPE name BASE primitive ENCODE ... DECODE ...`. Has an
+    /// underlying primitive (see `base_type`) and an encode/decode pipeline.
+    /// Built-in types like `uuid`, `boolean`, `numeric` register through
+    /// this path too.
     Custom,
     /// A domain defined with `CREATE DOMAIN name AS base [CHECK ...]`.
     /// Shares an underlying primitive with its base type but adds CHECK
@@ -230,32 +167,139 @@ pub enum ColumnTypeKind {
     Union,
 }
 
-/// The table column that a result column reads.
+/// Recursively infer the result primitive of a non-table-column expression
+/// and return its uppercase name (`"INTEGER"`, `"REAL"`, `"TEXT"`,
+/// `"NUMERIC"`, `"BLOB"`) or `None` when no determination can be made.
 ///
-/// Returned by [`Statement::get_column_origin`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ColumnOrigin {
-    /// `main`, `temp`, or the name an attached database was given.
-    pub database: String,
-    pub table: String,
-    pub column: String,
-    /// The declared type with its parameters, e.g. `VARCHAR(40)`. `None` for
-    /// a column declared without a type.
-    pub declared_type: Option<String>,
+/// Used by [`Statement::get_column_type_info`] to give wire-protocol layers
+/// a usable type for `SELECT 1+1`-style result columns. Goes beyond SQLite's
+/// `get_expr_affinity` (which deliberately stops at binary operators because
+/// SQLite's affinity model is about *column* coercion, not expression
+/// inference) by walking through arithmetic, bitwise, comparison, logical,
+/// and concat operators — letting `SELECT 42 + 1` report INT4 to a
+/// PostgreSQL client the way PG itself does.
+fn infer_expression_primitive(
+    expr: &turso_parser::ast::Expr,
+    referenced_tables: Option<&translate::plan::TableReferences>,
+) -> Option<&'static str> {
+    use turso_parser::ast::{Expr, Operator, UnaryOperator};
+
+    match expr {
+        // Bare literal: read the parsed concrete value type.
+        Expr::Literal(lit) => match translate::alter::literal_default_value(lit)
+            .ok()?
+            .value_type()
+        {
+            crate::types::ValueType::Integer => Some("INTEGER"),
+            crate::types::ValueType::Float => Some("REAL"),
+            crate::types::ValueType::Text => Some("TEXT"),
+            _ => None,
+        },
+        Expr::Parenthesized(exprs) if exprs.len() == 1 => {
+            infer_expression_primitive(exprs.first().unwrap(), referenced_tables)
+        }
+        Expr::Collate(inner, _) => infer_expression_primitive(inner, referenced_tables),
+        Expr::Unary(op, inner) => match op {
+            UnaryOperator::Not | UnaryOperator::BitwiseNot => Some("INTEGER"),
+            UnaryOperator::Negative => Some(combine_arithmetic_primitive(
+                Some("INTEGER"),
+                infer_expression_primitive(inner, referenced_tables),
+            )),
+            UnaryOperator::Positive => infer_expression_primitive(inner, referenced_tables),
+        },
+        Expr::Binary(left, op, right) => match op {
+            // Arithmetic: widen INTEGER × INTEGER to INTEGER, anything mixed
+            // with REAL becomes REAL, fall through to NUMERIC otherwise.
+            Operator::Add
+            | Operator::Subtract
+            | Operator::Multiply
+            | Operator::Divide
+            | Operator::Modulus => {
+                let l = infer_expression_primitive(left, referenced_tables);
+                let r = infer_expression_primitive(right, referenced_tables);
+                Some(combine_arithmetic_primitive(l, r))
+            }
+            // Bitwise: result is always INTEGER in both SQLite and PG.
+            Operator::BitwiseAnd
+            | Operator::BitwiseOr
+            | Operator::BitwiseNot
+            | Operator::LeftShift
+            | Operator::RightShift => Some("INTEGER"),
+            // Comparison and logical: SQLite returns 0/1 INTEGER; tursopg
+            // maps INTEGER to BOOL at the wire layer for boolean columns,
+            // but the type the wire layer reports is still INTEGER here.
+            Operator::Equals
+            | Operator::NotEquals
+            | Operator::Less
+            | Operator::LessEquals
+            | Operator::Greater
+            | Operator::GreaterEquals
+            | Operator::Is
+            | Operator::IsNot
+            | Operator::And
+            | Operator::Or
+            | Operator::ArrayContains
+            | Operator::ArrayOverlap => Some("INTEGER"),
+            // Concat is always TEXT.
+            Operator::Concat => Some("TEXT"),
+            // JSON ops fall through to the affinity machinery — `->` returns
+            // JSON / blob, `->>` returns TEXT; the existing affinity rules
+            // give the correct answer.
+            Operator::ArrowRight | Operator::ArrowRightShift => affinity_to_primitive(
+                translate::expr::get_expr_affinity(expr, referenced_tables, None),
+            ),
+        },
+        Expr::RowId { .. } => Some("INTEGER"),
+        // CAST, column references, and anything else: defer to the affinity
+        // machinery, which handles these shapes correctly.
+        _ => affinity_to_primitive(translate::expr::get_expr_affinity(
+            expr,
+            referenced_tables,
+            None,
+        )),
+    }
+}
+
+/// Map [`crate::vdbe::affinity::Affinity`] to the uppercase primitive name
+/// `infer_expression_primitive` returns. `Blob` collapses to `None` because
+/// SQLite's "no determined affinity" sentinel isn't a usable wire type.
+fn affinity_to_primitive(affinity: crate::vdbe::affinity::Affinity) -> Option<&'static str> {
+    match affinity {
+        crate::vdbe::affinity::Affinity::Integer => Some("INTEGER"),
+        crate::vdbe::affinity::Affinity::Real => Some("REAL"),
+        crate::vdbe::affinity::Affinity::Text => Some("TEXT"),
+        crate::vdbe::affinity::Affinity::Numeric => Some("NUMERIC"),
+        crate::vdbe::affinity::Affinity::Blob | crate::vdbe::affinity::Affinity::None => None,
+    }
+}
+
+/// Pick the widening primitive for an arithmetic binary op given each
+/// operand's inferred primitive. `INTEGER + INTEGER -> INTEGER`,
+/// `INTEGER + REAL -> REAL`, everything else collapses to `NUMERIC` (the
+/// safe wire default for a mixed-affinity numeric result).
+fn combine_arithmetic_primitive(
+    left: Option<&'static str>,
+    right: Option<&'static str>,
+) -> &'static str {
+    match (left, right) {
+        (Some("INTEGER"), Some("INTEGER")) => "INTEGER",
+        (Some("INTEGER"), Some("REAL"))
+        | (Some("REAL"), Some("INTEGER"))
+        | (Some("REAL"), Some("REAL")) => "REAL",
+        _ => "NUMERIC",
+    }
 }
 
 pub struct Statement {
     pub(crate) program: vdbe::Program,
-    state: DynBox<vdbe::ProgramState>,
-    connection: Arc<Connection>,
+    state: vdbe::ProgramState,
     pager: Arc<Pager>,
     /// indicates if the statement is a NORMAL/EXPLAIN/EXPLAIN QUERY PLAN
     query_mode: QueryMode,
     /// Flag to show if the statement was busy
     busy: bool,
-    /// Busy handler state for tracking invocations and timeouts. Boxed,
-    /// because few steps are busy and the state is 48 bytes.
-    busy_handler_state: Option<Box<BusyHandlerState>>,
+    /// Busy handler state for tracking invocations and timeouts
+    busy_handler_state: Option<BusyHandlerState>,
     /// Per-execution timeout override for this statement.
     /// - `None`: use connection default
     /// - `Some(Some(duration))`: override with a query-specific timeout
@@ -266,18 +310,13 @@ pub struct Statement {
     /// Byte offset in the original SQL string where this statement ends.
     /// Used by sqlite3_prepare_v2 to set the *pzTail output parameter.
     tail_offset: usize,
-    /// True once the statement has been stepped. Only a step changes the
-    /// connection or starts a transaction, so the drop of a statement that
-    /// was never stepped has nothing to reset.
-    stepped: bool,
     origin: StatementOrigin,
     /// True once this root statement has started executing and incremented
     /// `Connection::n_active_root_statements`.
     counted_as_active_root: bool,
     /// Post-ANALYZE stats refresh still in flight. `_step` drives it, handing
     /// its waits to the caller, and reports `Done` only once it has finished.
-    /// Boxed, because only ANALYZE has one and the state is 72 bytes.
-    analyze_refresh: Option<Box<RefreshAnalyzeStatsState>>,
+    analyze_refresh: Option<RefreshAnalyzeStatsState>,
     /// True for the parked statement backing an incremental blob handle.
     /// Counted separately in `Connection::n_active_blob_statements` so
     /// explicit checkpoints can subtract it — an open blob handle must not
@@ -286,17 +325,6 @@ pub struct Statement {
     /// True if this statement called `Connection::start_nested()` during
     /// construction and therefore must call `end_nested()` on drop.
     nested_guard_active: bool,
-    /// The command the statement was prepared from, when its SQL text cannot
-    /// be parsed again, so that preparing it again translates the command.
-    /// Boxed because a `Cmd` is about 440 bytes, and most statements have no
-    /// command here: each move of a statement copies all of its bytes.
-    reprepare_cmd: Option<Box<Cmd>>,
-    /// The parser that reads the SQL text when the statement is prepared again.
-    sql_text: SqlText,
-    /// The number of times that a step prepared the statement again. Unlike
-    /// [`StatementStatusCounter::Reprepare`], it cannot be reset and it does
-    /// not include the statements of subprograms.
-    reprepare_count: u64,
 }
 
 crate::assert::assert_send_sync!(Statement);
@@ -319,7 +347,7 @@ impl Statement {
     pub(crate) fn commit_index_methods(&mut self) {
         crate::vdbe::execute::index_method_on_transaction_committed_all(
             &mut self.state,
-            &self.connection,
+            &self.program.connection,
         );
     }
 
@@ -329,14 +357,12 @@ impl Statement {
 
     pub fn new(
         program: vdbe::Program,
-        connection: Arc<Connection>,
         pager: Arc<Pager>,
         query_mode: QueryMode,
         tail_offset: usize,
-    ) -> Result<Self> {
+    ) -> Self {
         Self::new_with_origin(
             program,
-            connection,
             pager,
             query_mode,
             tail_offset,
@@ -348,30 +374,14 @@ impl Statement {
     #[turso_macros::trace_stack]
     pub(crate) fn new_with_origin(
         program: vdbe::Program,
-        connection: Arc<Connection>,
         pager: Arc<Pager>,
         query_mode: QueryMode,
         tail_offset: usize,
         origin: StatementOrigin,
         nested_guard_active: bool,
-    ) -> Result<Self> {
+    ) -> Self {
         let (max_registers, cursor_count) = match query_mode {
-            // This match names each origin, so that a new origin does not
-            // compile before it chooses where it makes its registers.
-            QueryMode::Normal => match origin {
-                // The steps of a subprogram do not go through `prepare_step`,
-                // and a subprogram runs when it is made, so it makes its
-                // registers and cursor slots here.
-                StatementOrigin::Subprogram => (program.max_registers, program.cursor_ref.len()),
-                // The first step of these statements goes through
-                // `prepare_step`, which makes the registers and the cursor
-                // slots, so that a statement that is prepared and not run, as
-                // in a cache of statements, does not keep them.
-                StatementOrigin::Root
-                | StatementOrigin::InternalHelper
-                | StatementOrigin::EngineMetadataRead
-                | StatementOrigin::EngineSchemaWrite => (0, 0),
-            },
+            QueryMode::Normal => (program.max_registers, program.cursor_ref.len()),
             QueryMode::Explain => (EXPLAIN_COLUMNS.len(), 0),
             QueryMode::ExplainQueryPlan {
                 format: EqpFormat::Text,
@@ -380,18 +390,10 @@ impl Statement {
                 format: EqpFormat::Json,
             } => (EXPLAIN_QUERY_PLAN_JSON_COLUMNS.len(), 0),
         };
-        let state = vdbe::ProgramState::new_with_nan_policy(
-            max_registers,
-            cursor_count,
-            connection.nan_policy(),
-        );
-        let alloc = connection.db.allocators.statement.clone();
-        let state =
-            crate::with_statement_allocation_site!(ProgramState, DynBox::try_new_in(state, alloc))?;
-        Ok(Self {
+        let state = vdbe::ProgramState::new(max_registers, cursor_count);
+        Self {
             program,
             state,
-            connection,
             pager,
             query_mode,
             busy: false,
@@ -399,20 +401,12 @@ impl Statement {
             query_timeout_override: None,
             has_returned_row: false,
             tail_offset,
-            stepped: false,
             origin,
             counted_as_active_root: false,
             is_blob_handle: false,
             nested_guard_active,
             analyze_refresh: None,
-            reprepare_cmd: None,
-            reprepare_count: 0,
-            sql_text: if origin.is_engine() {
-                SqlText::Engine
-            } else {
-                SqlText::Dialect
-            },
-        })
+        }
     }
 
     /// Mark this statement as the parked backing statement of an incremental
@@ -430,7 +424,7 @@ impl Statement {
         self.tail_offset
     }
 
-    pub(crate) fn get_trigger(&self) -> Option<Arc<Trigger>> {
+    pub fn get_trigger(&self) -> Option<Arc<Trigger>> {
         self.program.trigger.clone()
     }
 
@@ -440,64 +434,6 @@ impl Statement {
 
     pub fn get_program(&self) -> &vdbe::Program {
         &self.program
-    }
-
-    /// Sets the memory budget of every hash table the statement builds and
-    /// returns the number of hash tables it builds.
-    #[cfg(feature = "test_helper")]
-    pub fn set_hash_build_mem_budget(&mut self, bytes: usize) -> usize {
-        let mut hash_builds = 0;
-        for insn in &mut Arc::make_mut(&mut self.program.prepared).insns {
-            if let vdbe::insn::Insn::HashBuild { data } = insn {
-                data.mem_budget = bytes;
-                hash_builds += 1;
-            }
-        }
-        hash_builds
-    }
-
-    /// Each place in the program that compares values, with the collation it
-    /// compares them with: the instructions, and the keys of the ephemeral
-    /// indexes. Functions and aggregates that never compare values carry an
-    /// unused collation, so they are left out.
-    #[cfg(feature = "test_helper")]
-    pub fn comparison_collations(&self) -> Vec<(String, crate::CollationSeq)> {
-        use vdbe::{builder::CursorType, insn::Insn};
-
-        let program = &self.program.prepared;
-        let instructions = program
-            .insns
-            .iter()
-            .filter(|insn| match insn {
-                Insn::Function { func, .. } => func.func.needs_collation(),
-                Insn::AggStep { data } => data.func.compares_values(),
-                _ => true,
-            })
-            .flat_map(|insn| {
-                insn.collations()
-                    .into_iter()
-                    .map(move |collation| (format!("{insn:?}"), collation))
-            });
-        let index_keys = program
-            .cursor_ref
-            .iter()
-            .filter_map(|(_, cursor_type)| match cursor_type {
-                CursorType::BTreeIndex(index) if index.ephemeral => Some(index),
-                _ => None,
-            })
-            .flat_map(|index| {
-                index.columns.iter().map(move |column| {
-                    (
-                        format!("key {} of index {}", column.name, index.name.as_str()),
-                        column.collation.clone(),
-                    )
-                })
-            });
-        instructions.chain(index_keys).collect()
-    }
-
-    pub fn get_connection(&self) -> &Arc<Connection> {
-        &self.connection
     }
 
     pub fn get_pager(&self) -> &Arc<Pager> {
@@ -516,14 +452,14 @@ impl Statement {
             .store(n, crate::sync::atomic::Ordering::SeqCst);
     }
 
-    pub(crate) fn n_total_change(&self) -> i64 {
+    pub fn n_total_change(&self) -> i64 {
         self.state
             .n_total_change
             .load(crate::sync::atomic::Ordering::SeqCst)
     }
 
-    pub(crate) fn set_mv_tx(&mut self, mv_tx: Option<(u64, TransactionMode)>) {
-        self.connection.set_mv_tx(mv_tx);
+    pub fn set_mv_tx(&mut self, mv_tx: Option<(u64, TransactionMode)>) {
+        self.program.connection.set_mv_tx(mv_tx);
     }
 
     pub fn interrupt(&mut self) {
@@ -560,18 +496,9 @@ impl Statement {
             StatementStatusCounter::Sort => metrics.sort_operations,
             StatementStatusCounter::VmStep => metrics.insn_executed,
             StatementStatusCounter::Reprepare => metrics.reprepares,
-            StatementStatusCounter::Run => metrics.runs,
             StatementStatusCounter::RowsRead => metrics.rows_read,
             StatementStatusCounter::RowsWritten => metrics.rows_written,
         }
-    }
-
-    /// Returns the number of times that a step prepared this statement again.
-    /// When the number changes, the result columns can be different, so a
-    /// caller that keeps a copy of their names or types must read them again.
-    /// [`Self::reset_stmt_status`] and [`Self::reset_metrics`] do not reset it.
-    pub fn reprepare_count(&self) -> u64 {
-        self.reprepare_count
     }
 
     pub fn reset_stmt_status(&mut self, counter: StatementStatusCounter) {
@@ -579,7 +506,7 @@ impl Statement {
     }
 
     pub fn mv_store(&self) -> impl Deref<Target = Option<Arc<MvStore>>> {
-        self.connection.mv_store()
+        self.program.connection.mv_store()
     }
 
     /// Take the pending IO completions from this statement.
@@ -587,14 +514,6 @@ impl Statement {
     /// This is used by async state machines that need to yield the completions.
     pub fn take_io_completions(&mut self) -> Option<crate::types::IOCompletions> {
         self.state.io_completions.take()
-    }
-
-    /// Clone the pending completion handle without removing it from the statement.
-    pub fn io_completions(&self) -> Option<crate::types::IOCompletions> {
-        self.state
-            .io_completions
-            .as_ref()
-            .map(|io| crate::types::IOCompletions(io.0.clone()))
     }
 
     fn arm_query_timeout_if_needed(&mut self) {
@@ -605,7 +524,7 @@ impl Statement {
         }
         let timeout = match self.query_timeout_override {
             Some(timeout_override) => timeout_override,
-            None => match self.connection.get_query_timeout_ms() {
+            None => match self.program.connection.get_query_timeout_ms() {
                 0 => None,
                 millis => Some(Duration::from_millis(millis)),
             },
@@ -616,28 +535,25 @@ impl Statement {
         self.state.query_deadline = Some(self.pager.io.current_time_monotonic() + timeout);
     }
 
-    fn release_active_root_if_counted(&mut self, statement_failed: bool) {
+    fn release_active_root_if_counted(&mut self) {
         if self.counted_as_active_root {
-            let conn = &self.connection;
-            if let Some(hooks) = conn.hooks() {
-                hooks.root_statement_ended(conn, statement_failed);
-            }
             // Blob count drops before the root count so a concurrent
             // checkpoint-guard read never sees fewer non-blob statements
             // than are really active (a stale-high read only causes a
             // spurious StatementsInProgress, never a missed one).
             if self.is_blob_handle {
-                self.connection
+                self.program
+                    .connection
                     .n_active_blob_statements
                     .fetch_sub(1, Ordering::SeqCst);
             }
-            self.state.stop_counting_as_reader(conn);
             let previous = self
+                .program
                 .connection
                 .n_active_root_statements
                 .fetch_sub(1, Ordering::SeqCst);
             if previous == 1 {
-                self.connection.clear_interrupt_if_idle();
+                self.program.connection.clear_interrupt_if_idle();
             }
             self.counted_as_active_root = false;
         }
@@ -648,22 +564,6 @@ impl Statement {
     /// gated behind cheap flag tests and kept out of line. A row in the middle
     /// of a scan runs only the interpreter call and the result-row bookkeeping.
     fn _step(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
-        // An MVCC commit that yielded has taken its transaction out of the
-        // `Active` state and may have built its log record. Another statement
-        // of this connection that read, wrote, rolled back or ended that
-        // transaction now would change rows the commit is publishing, so it
-        // must wait until the commit has removed the transaction. Checked on
-        // every step, since a statement started before the commit can be
-        // stepped again too.
-        if self.connection.n_active_mvcc_commits.load(Ordering::SeqCst) > 0
-            && self.origin.is_top_level()
-            && !self.state.has_active_mvcc_commit()
-        {
-            return Err(LimboError::StatementsInProgress(
-                "cannot run a statement while a commit is in progress",
-            ));
-        }
-        self.stepped = true;
         // ANALYZE already ran to Done; only its stats refresh is outstanding.
         // Checked first: the root-statement count was released at Done, so
         // `prepare_step` must not re-register this statement as a root.
@@ -680,14 +580,11 @@ impl Statement {
         }
         let res = match self.query_mode {
             QueryMode::Normal => {
-                match self.program.normal_step(
-                    &mut self.state,
-                    &self.connection,
-                    &self.pager,
-                    waker,
-                ) {
+                match self
+                    .program
+                    .normal_step(&mut self.state, &self.pager, waker)
+                {
                     ProgramStep::Row => {
-                        self.state.pending_fresh_tx = None;
                         self.busy = true;
                         self.has_returned_row = true;
                         return Ok(StepResult::Row);
@@ -695,13 +592,9 @@ impl Statement {
                     step => step.into(),
                 }
             }
-            _ => self.program.step(
-                &mut self.state,
-                &self.connection,
-                &self.pager,
-                self.query_mode,
-                waker,
-            ),
+            _ => self
+                .program
+                .step(&mut self.state, &self.pager, self.query_mode, waker),
         };
         self.finish_step(res, waker)
     }
@@ -710,10 +603,10 @@ impl Statement {
     /// `sqlite_stat1` scan waits and `Done` once it finished or gave up; the
     /// refresh is best-effort, so its errors are logged, not surfaced.
     fn drive_analyze_refresh(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
-        let Some(refresh) = self.analyze_refresh.as_deref_mut() else {
+        let Some(refresh) = self.analyze_refresh.as_mut() else {
             return Ok(StepResult::Done);
         };
-        match refresh_analyze_stats_nonblock(&self.connection, refresh) {
+        match refresh_analyze_stats_nonblock(&self.program.connection, refresh) {
             Ok(crate::IOResult::IO(io)) => {
                 self.busy = true;
                 io.set_waker(waker);
@@ -739,13 +632,14 @@ impl Statement {
     /// hand back to the caller when the statement must not run yet.
     #[inline(never)]
     fn prepare_step(&mut self, waker: Option<&Waker>) -> Result<Option<StepResult>> {
-        if !self.counted_as_active_root && self.origin.is_top_level() {
-            self.connection.start_root_statement()?;
+        if !self.counted_as_active_root && matches!(self.origin, StatementOrigin::Root) {
+            self.program.connection.start_root_statement()?;
             self.counted_as_active_root = true;
             // After the root count, so the checkpoint guard's subtraction
             // can only read stale-high (see release_active_root_if_counted).
             if self.is_blob_handle {
-                self.connection
+                self.program
+                    .connection
                     .n_active_blob_statements
                     .fetch_add(1, Ordering::SeqCst);
             }
@@ -753,34 +647,21 @@ impl Statement {
         if matches!(self.state.execution_state, ProgramExecutionState::Init)
             && self.origin != StatementOrigin::InternalHelper
         {
-            if self.state.db_mv_store(&self.connection).is_some() {
+            if self.state.db_mv_store(&self.program.connection).is_some() {
                 // MVCC checkpoints can publish internal schema roots without changing
                 // SQLite's schema cookie, so refresh before deciding whether to reprepare.
-                self.connection.maybe_update_schema();
+                self.program.connection.maybe_update_schema();
             }
             if !self
                 .program
                 .prepare_context
-                .matches_connection(&self.connection)
+                .matches_connection(&self.program.connection)
             {
                 if let Err(err) = self.reprepare() {
-                    self.release_active_root_if_counted(true);
+                    self.release_active_root_if_counted();
                     return Err(err);
                 }
             }
-        }
-        // A statement in normal mode makes its registers and cursor slots at
-        // its first step (see `new_with_origin`). The first step of each
-        // statement gets here, because the statement does not count as an
-        // active root before it, also when its state is not `Init`: an
-        // interrupt before the first step sets it to `Interrupted`. The steps
-        // in the middle of a run of a root statement do not get here, so they
-        // do not pay for this check.
-        if self.query_mode == QueryMode::Normal {
-            self.state.make_registers_and_cursors(
-                self.program.max_registers,
-                self.program.cursor_ref.len(),
-            );
         }
 
         self.arm_query_timeout_if_needed();
@@ -811,7 +692,6 @@ impl Statement {
         waker: Option<&Waker>,
     ) -> Result<StepResult> {
         const MAX_SCHEMA_RETRY: usize = 50;
-        let mut reprepares = 0;
         for attempt in 0..MAX_SCHEMA_RETRY {
             // Only reprepare if we still need to update schema
             if !matches!(&res, Err(err) if matches!(**err, LimboError::SchemaUpdated)) {
@@ -822,9 +702,9 @@ impl Statement {
             // disk). Allow a few retries for the in-process case where reprepare
             // *can* resolve the issue, but bail early to avoid burning 50 attempts.
             if attempt >= 2
-                && !self.connection.get_auto_commit()
+                && !self.program.connection.get_auto_commit()
                 && matches!(
-                    self.connection.get_tx_state(),
+                    self.program.connection.get_tx_state(),
                     TransactionState::Write { .. } | TransactionState::PendingUpgrade { .. }
                 )
             {
@@ -835,36 +715,17 @@ impl Statement {
                 .rollback_autocommit_txn()
                 .and_then(|()| self.reprepare())
             {
-                self.release_active_root_if_counted(true);
+                self.release_active_root_if_counted();
                 return Err(err);
             }
-            res = self.program.step(
-                &mut self.state,
-                &self.connection,
-                &self.pager,
-                self.query_mode,
-                waker,
-            );
-            reprepares += 1;
-        }
-        if reprepares == MAX_SCHEMA_RETRY
-            && matches!(&res, Err(err) if matches!(**err, LimboError::SchemaUpdated))
-        {
-            // This really shouldn't happen. If it does, it's likely a bug
-            // (like the one from https://github.com/tursodatabase/turso/pull/12047).
-            turso_soft_unreachable!(
-                "statement still failed with SchemaUpdated after every reprepare",
-                {
-                    "sql": self.program.sql,
-                    "auto_commit": self.connection.get_auto_commit(),
-                    "tx_state": self.connection.get_tx_state()
-                }
-            );
+            res = self
+                .program
+                .step(&mut self.state, &self.pager, self.query_mode, waker);
         }
 
         // Aggregate metrics when statement completes
         if matches!(res, Ok(StepResult::Done)) {
-            let connection = &self.connection;
+            let connection = &self.program.connection;
             self.state
                 .with_metrics(|metrics| connection.metrics.write().record_statement(metrics));
             self.busy = false;
@@ -876,13 +737,13 @@ impl Statement {
                 // The stats refresh runs a SELECT on this same connection. At
                 // this point ANALYZE is already Done, so it must not count as a
                 // sibling root statement for that internal SELECT.
-                self.release_active_root_if_counted(false);
+                self.release_active_root_if_counted();
                 // Drive the refresh as a state machine instead of pumping
                 // `io.step()` here: its `sqlite_stat1` scan can have to wait
                 // for another transaction, and only the caller's scheduler can
                 // let that transaction run. Until it finishes this statement
                 // keeps reporting IO/Yield, then Done.
-                self.analyze_refresh = Some(Box::new(RefreshAnalyzeStatsState::Start));
+                self.analyze_refresh = Some(RefreshAnalyzeStatsState::Start);
                 return self.drive_analyze_refresh(waker);
             }
         } else {
@@ -892,12 +753,12 @@ impl Statement {
         // Handle busy result by invoking the busy handler
         if matches!(res, Ok(StepResult::Busy)) {
             let now = self.pager.io.current_time_monotonic();
-            let handler = self.connection.get_busy_handler();
+            let handler = self.program.connection.get_busy_handler();
 
             // Initialize or get existing busy handler state
             let busy_state = self
                 .busy_handler_state
-                .get_or_insert_with(|| Box::new(BusyHandlerState::new(now)));
+                .get_or_insert_with(|| BusyHandlerState::new(now));
 
             // Invoke the busy handler to determine if we should retry
             if busy_state.invoke(&handler, now) {
@@ -922,12 +783,7 @@ impl Statement {
         if self.counted_as_active_root
             && (matches!(res, Ok(StepResult::Done | StepResult::Interrupt)) || res.is_err())
         {
-            self.release_active_root_if_counted(!matches!(res, Ok(StepResult::Done)));
-        }
-
-        if matches!(res, Ok(StepResult::Done)) || res.is_err() {
-            self.program
-                .reset_defer_foreign_keys_after_statement(&self.connection);
+            self.release_active_root_if_counted();
         }
 
         // If the bytecode aborted between SequenceBeginInnerTx and
@@ -939,147 +795,32 @@ impl Statement {
         // enough because callers do not always reset on error before
         // running another statement.
         if res.is_err() {
-            self.rollback_pending_fresh_tx_if_needed();
             self.cleanup_orphaned_seq_inner_tx();
-        }
-
-        // When the step returns Busy (no more busy-handler retries) and we
-        // freshly opened an MVCC transaction for a Pending explicit tx,
-        // roll it back so the next step gets a fresh snapshot.  Without
-        // this, the snapshot would be pinned to the moment of the failed
-        // attempt rather than to the first statement that actually succeeds,
-        // which diverges from what the caller observes.
-        //
-        // Also reset pc and cursors so Insn::Transaction re-opens the MVCC
-        // tx on retry.  Without the reset, pc stays past Insn::Transaction
-        // and later instructions (e.g. OpenWrite for DDL) find no MVCC tx.
-        if matches!(res, Ok(StepResult::Busy)) {
-            let had_pending_tx = self.state.pending_fresh_tx.is_some() && !self.has_returned_row;
-            self.rollback_pending_fresh_tx_if_needed();
-            if had_pending_tx {
-                // reset(None, None) will set is_active_write = false, but the
-                // connection-level n_active_writes counter needs to be
-                // decremented first or the retry will see a spurious "writer
-                // already active" error at Insn::Transaction.
-                if self.state.is_active_write {
-                    let prev = self
-                        .connection
-                        .n_active_writes
-                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                    debug_assert_eq!(prev, 1, "writer count mismatch before statement restart");
-                }
-                self.state.stop_counting_as_reader(&self.connection);
-                self.state.reset(None, None);
-            }
-        }
-
-        if matches!(res, Ok(StepResult::Done)) {
-            self.state.pending_fresh_tx = None;
         }
 
         // The interpreter chain carries a boxed error to keep per-row returns
         // register-sized; unbox once at the public boundary.
-        res.map_err(|err| (*err).into_structured_constraint())
+        res.map_err(|err| *err)
     }
 
     #[inline]
     pub fn step(&mut self) -> Result<StepResult> {
-        self._step(None).map_err(|error| self.format_error(error))
-    }
-
-    /// Like [`Self::step`], but a constraint violation stays a
-    /// [`LimboError::ConstraintViolation`] that names its kind in every
-    /// dialect, so the caller can report its extended result code.
-    #[inline]
-    pub fn step_with_structured_errors(&mut self) -> Result<StepResult> {
         self._step(None)
     }
 
     #[inline]
     pub fn step_with_waker(&mut self, waker: &Waker) -> Result<StepResult> {
         self._step(Some(waker))
-            .map_err(|error| self.format_error(error))
-    }
-
-    /// Runs one step of this subprogram with `caller_registers`, the registers
-    /// of the program that runs it, lent to it. The subprogram reads its
-    /// parameters in these registers through `param_registers`, so the call
-    /// copies no parameters. Moving the registers moves one boxed slice. The
-    /// registers go back to the caller after the step, whatever its result:
-    /// after an IO yield, the statement of the caller can be reset or dropped,
-    /// and it must own its registers then.
-    pub(crate) fn step_subprogram_with_caller_registers(
-        &mut self,
-        caller_registers: &mut vdbe::registers::Registers,
-        param_registers: &crate::sync::Arc<[usize]>,
-    ) -> Result<StepResult> {
-        let no_registers = vdbe::registers::Registers::new(0, caller_registers.nan_policy());
-        self.state.lend_caller_registers(
-            std::mem::replace(caller_registers, no_registers),
-            crate::sync::Arc::clone(param_registers),
-        );
-        let result = self.step_subprogram();
-        *caller_registers = self.state.take_caller_registers();
-        result
     }
 
     /// Fast step for trigger/FK subprograms: skips reprepare checks, timeout
     /// arming, busy handler, metrics recording, and schema retry.
     /// The parent statement handles all of those concerns.
     #[inline]
-    pub(crate) fn step_subprogram(&mut self) -> Result<StepResult> {
-        self.stepped = true;
+    pub fn step_subprogram(&mut self) -> Result<StepResult> {
         self.program
-            .step(
-                &mut self.state,
-                &self.connection,
-                &self.pager,
-                self.query_mode,
-                None,
-            )
+            .step(&mut self.state, &self.pager, self.query_mode, None)
             .map_err(|err| *err)
-    }
-
-    fn format_error(&self, error: LimboError) -> LimboError {
-        self.connection.dialect().format_error(error)
-    }
-
-    /// Makes a trigger or foreign key action see the same current time as
-    /// the statement that runs it, as SQLite does.
-    pub(crate) fn set_current_time(&mut self, now: crate::WallClockInstant) {
-        self.state.current_time = Some(now);
-    }
-
-    /// Makes a trigger or foreign key action see the statement and
-    /// transaction times of the statement that runs it.
-    pub(crate) fn set_statement_times(&mut self, times: crate::dialect::StatementTimes) {
-        self.state.statement_times = Some(times);
-    }
-
-    /// Moves the parent statement's immediate FK violation state into this
-    /// subprogram so parent and child share one statement counter.
-    pub(crate) fn set_fk_immediate_violations(&mut self, violations: vdbe::StmtFkViolations) {
-        self.state.set_fk_immediate_violations(violations);
-    }
-
-    /// Moves this subprogram's immediate FK violation state back to the parent
-    /// statement when the subprogram finishes.
-    pub(crate) fn take_fk_immediate_violations(&mut self) -> vdbe::StmtFkViolations {
-        self.state.take_fk_immediate_violations()
-    }
-
-    /// Makes a trigger or foreign key action stop at the deadline of the
-    /// statement that runs it.
-    pub(crate) fn set_query_deadline(&mut self, deadline: Option<crate::MonotonicInstant>) {
-        self.state.query_deadline = deadline;
-    }
-
-    pub(crate) fn abort_subprogram(&mut self, err: Option<&LimboError>) -> Result<()> {
-        let result = self
-            .program
-            .abort(&self.connection, &self.pager, err, &mut self.state, false);
-        self.state.execution_state = vdbe::ProgramExecutionState::Failed;
-        result
     }
 
     pub fn run_ignore_rows(&mut self) -> Result<()> {
@@ -1220,7 +961,7 @@ impl Statement {
     }
 
     fn rollback_autocommit_txn(&mut self) -> Result<()> {
-        let conn = self.connection.clone();
+        let conn = self.program.connection.clone();
         let main_pager = conn.pager.load().clone();
 
         // SchemaUpdated bypasses the normal abort rollback path, so in
@@ -1275,35 +1016,21 @@ impl Statement {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
-    /// Makes preparing the statement again translate `cmd`, the command it
-    /// was prepared from, instead of parsing its SQL text.
-    pub(crate) fn reprepare_from(&mut self, cmd: Cmd) {
-        self.reprepare_cmd = Some(Box::new(cmd));
-    }
-
-    pub(crate) fn read_sql_as(&mut self, sql_text: SqlText) {
-        self.sql_text = sql_text;
-    }
-
     fn reprepare(&mut self) -> Result<()> {
         tracing::trace!("repreparing statement");
-        let conn = self.connection.clone();
+        let conn = self.program.connection.clone();
         if conn.get_auto_commit() && !conn.schema_reparse_in_progress() {
             conn.maybe_reparse_schema()?;
         }
 
-        // While the connection holds a read snapshot, compile against the schema in it. Otherwise
-        // copy the shared schema cache when it is newer, or when an MVCC checkpoint changed btree
-        // roots without changing the schema version.
-        conn.refresh_schema_for_reprepare()?;
+        // Refresh from shared schema only when shared is newer; this preserves a
+        // connection-local schema that is ahead of shared. An MVCC checkpoint can
+        // publish new btree roots without bumping the schema cookie, so
+        // same-version reprepare still refreshes it.
+        conn.refresh_schema_from_shared_for_reprepare();
         let new_program = {
-            let cmd = match &self.reprepare_cmd {
-                Some(cmd) => Cmd::clone(cmd),
-                None => {
-                    let (cmd, _) = conn.parse_sql_as(&self.program.sql, self.sql_text)?;
-                    cmd.expect("Same SQL string should be able to be parsed")
-                }
-            };
+            let (cmd, _) = conn.parse_sql(&self.program.sql)?;
+            let cmd = cmd.expect("Same SQL string should be able to be parsed");
 
             let syms = conn.syms.read();
             let mode = self.query_mode;
@@ -1311,6 +1038,7 @@ impl Statement {
             crate::turso_assert_eq!(QueryMode::new(&cmd), mode);
             let (Cmd::Stmt(stmt) | Cmd::Explain(stmt) | Cmd::ExplainQueryPlan { stmt, .. }) = cmd;
             let schema = conn.schema.read().clone();
+            let prepare_options = PrepareOptions::default();
             translate::translate(
                 &schema,
                 stmt,
@@ -1320,6 +1048,7 @@ impl Statement {
                 mode,
                 &self.program.sql,
                 self.origin,
+                &prepare_options,
             )?
         };
 
@@ -1344,7 +1073,6 @@ impl Statement {
         )?;
         self.state.metrics.reprepares = self.state.metrics.reprepares.saturating_add(1);
         self.program = new_program;
-        self.reprepare_count = self.reprepare_count.wrapping_add(1);
         // Load the parameters back into the state
         self.state.parameters = parameters;
         Ok(())
@@ -1383,42 +1111,30 @@ impl Statement {
                     return Cow::Borrowed(alias);
                 }
 
-                let full = self.connection.get_full_column_names();
-                let short = self.connection.get_short_column_names();
+                let full = self.program.connection.get_full_column_names();
+                let short = self.program.connection.get_short_column_names();
 
-                // 2. For column and rowid references, apply full/short column name logic.
-                // A column that the planner bound as an expression is not a column
-                // reference, also after a rewrite replaced it with a column of a subquery.
-                let reference =
-                    crate::translate::expr::unwrap_parens(&column.expr).unwrap_or(&column.expr);
-                match reference {
-                    crate::ast::Expr::Column { table, .. }
-                    | crate::ast::Expr::RowId { table, .. }
-                        if !matches!(column.name_source, NameSource::Text) =>
-                    {
+                // 2. For column references, apply full/short column name logic.
+                match &column.expr {
+                    turso_parser::ast::Expr::Column {
+                        table,
+                        column: col_idx,
+                        ..
+                    } => {
                         if full {
-                            // full_column_names=ON: use REAL_TABLE_NAME.COLUMN. The column that
-                            // the planner bound gives them, because a rewrite can move the
-                            // reference into a subquery.
-                            if let Some((table, name)) = column.name_source.column() {
-                                return Cow::Owned(format!("{}.{}", table.legacy_name(), name));
-                            }
+                            // full_column_names=ON: use REAL_TABLE_NAME.COLUMN
                             if let Some((_, table_ref)) = self
                                 .program
                                 .table_references
                                 .find_table_by_internal_id(*table)
                             {
-                                let col_name = match reference {
-                                    crate::ast::Expr::Column {
-                                        column: col_idx, ..
-                                    } => table_ref.get_column_at(*col_idx).map(|c| c.name.as_str()),
-                                    // The rowid alias column, else rowid.
-                                    _ => column.name(&self.program.table_references),
-                                }
-                                .unwrap_or("?");
+                                let col_name = table_ref
+                                    .get_column_at(*col_idx)
+                                    .and_then(|c| c.name.as_deref())
+                                    .unwrap_or("?");
                                 return Cow::Owned(format!(
                                     "{}.{}",
-                                    table_ref.legacy_name(),
+                                    table_ref.get_name(),
                                     col_name
                                 ));
                             }
@@ -1462,15 +1178,30 @@ impl Statement {
     }
 
     pub fn get_column_table_name(&self, idx: usize) -> Option<Cow<'_, str>> {
-        self.get_column_origin(idx)
-            .map(|origin| Cow::Owned(origin.table))
+        if matches!(
+            self.query_mode,
+            QueryMode::Explain | QueryMode::ExplainQueryPlan { .. }
+        ) {
+            return None;
+        }
+        let column = &self.program.result_columns.get(idx).expect("No column");
+        match &column.expr {
+            turso_parser::ast::Expr::Column { table, .. } => self
+                .program
+                .table_references
+                .find_table_by_internal_id(*table)
+                .map(|(_, table_ref)| Cow::Borrowed(table_ref.get_name())),
+            _ => None,
+        }
     }
 
     /// Returns the declared type of a result column.
     ///
-    /// This behaves like SQLite's `sqlite3_column_decltype()`: the declared type,
-    /// with its parameters, of the table column that the result column reads (see
-    /// [Self::get_column_origin]), or None for an expression.
+    /// This behaves similarly to SQLite's `sqlite3_column_decltype()`:
+    /// If the Nth column of the returned result set of a SELECT is a table column
+    /// (not an expression or subquery) then the declared type of the table column
+    /// is returned. If the Nth column of the result set is an expression or subquery,
+    /// then None is returned. The returned string is always UTF-8 encoded.
     ///
     /// See: <https://sqlite.org/c3ref/column_decltype.html>
     pub fn get_column_decltype(&self, idx: usize) -> Option<String> {
@@ -1489,85 +1220,27 @@ impl Statement {
             };
             return Some(column_types.get(idx).expect("No column").to_string());
         }
-        self.get_column_origin(idx)?.declared_type
-    }
-
-    /// Returns the table column that a result column reads.
-    ///
-    /// This behaves like SQLite's `sqlite3_column_database_name()`,
-    /// `sqlite3_column_table_name()`, `sqlite3_column_origin_name()` and
-    /// `sqlite3_column_decltype()` together: a column of a FROM-clause
-    /// subquery, view or CTE is followed to the table column it reads, and an
-    /// expression has no origin. A compound subquery is followed through its
-    /// last SELECT, as in SQLite. Unlike SQLite, a scalar subquery such as
-    /// `(SELECT name FROM users)` has no origin.
-    ///
-    /// See: <https://sqlite.org/c3ref/column_database_name.html>
-    pub fn get_column_origin(&self, idx: usize) -> Option<ColumnOrigin> {
-        if self.query_mode != QueryMode::Normal {
-            return None;
+        let column = &self.program.result_columns.get(idx).expect("No column");
+        match &column.expr {
+            turso_parser::ast::Expr::Column {
+                table,
+                column: column_idx,
+                ..
+            } => {
+                let (_, table_ref) = self
+                    .program
+                    .table_references
+                    .find_table_by_internal_id(*table)?;
+                let table_column = table_ref.get_column_at(*column_idx)?;
+                let ty_str = &table_column.ty_str;
+                if ty_str.is_empty() {
+                    None
+                } else {
+                    Some(ty_str.clone())
+                }
+            }
+            _ => None,
         }
-        let column = self.program.result_columns.get(idx).expect("No column");
-        self.column_origin(&column.expr, &self.program.table_references)
-    }
-
-    fn column_origin(
-        &self,
-        expr: &crate::ast::Expr,
-        tables: &TableReferences,
-    ) -> Option<ColumnOrigin> {
-        let (table_id, column_idx) = match expr {
-            crate::ast::Expr::Column { table, column, .. } => (*table, Some(*column)),
-            crate::ast::Expr::RowId { table, .. } => (*table, None),
-            crate::ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
-                return self.column_origin(&exprs[0], tables);
-            }
-            _ => return None,
-        };
-        let (namespace, table) = tables
-            .find_joined_table_by_internal_id(table_id)
-            .map(|joined| (joined.namespace, &joined.table))
-            .or_else(|| {
-                tables
-                    .find_outer_query_ref_by_internal_id(table_id)
-                    .map(|outer| (outer.namespace, &outer.table))
-            })?;
-        let table_column = match (table, column_idx) {
-            (Table::FromClauseSubquery(subquery), Some(column_idx)) => {
-                let select = match subquery.plan.as_ref() {
-                    Plan::Select(select) => select,
-                    Plan::CompoundSelect { right_most, .. } => right_most,
-                    _ => return None,
-                };
-                let result_column = select.result_columns.get(column_idx)?;
-                return self.column_origin(&result_column.expr, &select.table_references);
-            }
-            (Table::BTree(_) | Table::Virtual(_), Some(column_idx)) => {
-                Some(table.get_column_at(column_idx)?)
-            }
-            (Table::BTree(btree), None) => btree.get_rowid_alias_column().map(|(_, c)| c),
-            _ => return None,
-        };
-        let (column, declared_type) = match table_column {
-            Some(table_column) => (
-                table_column.name.clone(),
-                Some(table_column.declared_type()).filter(|ty| !ty.is_empty()),
-            ),
-            None => ("rowid".to_string(), Some("INTEGER".to_string())),
-        };
-        let database_id = match table {
-            // SQLite keeps table-valued functions such as json_each() in main.
-            Table::Virtual(vtab) if vtab.kind == turso_ext::VTabKind::TableValuedFunction => {
-                crate::MAIN_DB_ID
-            }
-            _ => namespace.database_id,
-        };
-        Some(ColumnOrigin {
-            database: self.connection.namespace_name(database_id)?,
-            table: table.legacy_name(),
-            column,
-            declared_type,
-        })
     }
 
     /// Returns rich type information for a result column.
@@ -1575,19 +1248,21 @@ impl Statement {
     /// This is Turso's single entry point for "what is the type of this
     /// column?" — covering both **direct table-column references** (where the
     /// schema carries declared name, array depth, custom-type kind, and the
-    /// resolved primitive) and **computed expressions** (which report the
-    /// primitive behind the expression's type). The answer is worked out
-    /// when the statement is compiled.
+    /// resolved primitive) and **computed expressions** (where the SQLite-
+    /// style affinity machinery infers a primitive type from the expression
+    /// shape). One call, one shape, regardless of which path applies.
     ///
     /// ### Return value
     ///
-    /// - `Err(_)` when the connection is in SQLite mode, which has no
-    ///   custom types.
+    /// - `Err(_)` when this connection does not have the experimental
+    ///   custom-types feature enabled. This API is the public surface of the
+    ///   custom-types system; callers must opt in by enabling
+    ///   `--experimental-custom-types` (or `DatabaseOpts::with_custom_types`)
+    ///   before they can rely on it.
     /// - `Ok(None)` when the statement is in EXPLAIN mode, when `idx` is out
     ///   of bounds, when the result column has no schema column behind it
-    ///   and its value may be a blob or anything (including arithmetic on a
-    ///   custom type, whose operator decides the result), or when a join/CTE
-    ///   reference can't be resolved.
+    ///   AND the affinity machinery returns `BLOB` (i.e. "no determined
+    ///   affinity"), or when a join/CTE reference can't be resolved.
     /// - `Ok(Some(info))` otherwise. For a table-column reference, `info`
     ///   carries the declared name verbatim; for an expression, `declared_name`
     ///   is the inferred-affinity primitive (`"INTEGER"`, `"TEXT"`, `"REAL"`,
@@ -1597,15 +1272,87 @@ impl Statement {
     /// returned struct is `#[non_exhaustive]` so additional metadata can be
     /// added over time without breaking callers.
     pub fn get_column_type_info(&self, idx: usize) -> Result<Option<ColumnTypeInfo>> {
-        let Some(types) = &self.program.result_column_types else {
+        if !self.program.connection.experimental_custom_types_enabled() {
             return Err(LimboError::ParseError(
-                "get_column_type_info is not supported in SQLite mode".to_string(),
+                "get_column_type_info requires --experimental-custom-types".to_string(),
             ));
-        };
+        }
         if self.query_mode != QueryMode::Normal {
             return Ok(None);
         }
-        Ok(types.get(idx).cloned().flatten())
+        let Some(column) = self.program.result_columns.get(idx) else {
+            return Ok(None);
+        };
+        // Direct table-column reference: pull declared name, array depth, and
+        // any registered CREATE TYPE / CREATE DOMAIN resolution out of the
+        // schema. Anything else falls through to the expression-affinity
+        // inference path below.
+        if let turso_parser::ast::Expr::Column {
+            table,
+            column: column_idx,
+            ..
+        } = &column.expr
+        {
+            let Some((_, table_ref)) = self
+                .program
+                .table_references
+                .find_table_by_internal_id(*table)
+            else {
+                return Ok(None);
+            };
+            let Some(table_column) = table_ref.get_column_at(*column_idx) else {
+                return Ok(None);
+            };
+            let declared_name = table_column.ty_str.clone();
+            let array_dimensions = table_column.array_dimensions();
+            let schema = self.program.connection.schema.read();
+            let resolved = schema
+                .resolve_type(&declared_name, table_ref.is_strict())
+                .ok()
+                .flatten();
+            // `kind` is computed from the leaf TypeDef in the resolution chain:
+            // STRUCT and UNION are tagged on `TypeDefKind`, DOMAIN is tagged
+            // separately on `TypeDef.is_domain`, and anything else registered
+            // through CREATE TYPE is a Custom. A column whose declared name
+            // does not appear in the type registry is a Builtin.
+            let (base_type, kind) = match resolved {
+                Some(resolved) => {
+                    let leaf = resolved.leaf();
+                    let kind = if leaf.is_struct() {
+                        ColumnTypeKind::Struct
+                    } else if leaf.is_union() {
+                        ColumnTypeKind::Union
+                    } else if leaf.is_domain {
+                        ColumnTypeKind::Domain
+                    } else {
+                        ColumnTypeKind::Custom
+                    };
+                    (Some(resolved.primitive.to_uppercase()), kind)
+                }
+                None => (None, ColumnTypeKind::Builtin),
+            };
+            drop(schema);
+            return Ok(Some(ColumnTypeInfo {
+                declared_name,
+                array_dimensions,
+                base_type,
+                kind,
+            }));
+        }
+        // Not a table column: infer the result primitive from the
+        // expression's shape (literal value type, operand types of a binary
+        // op, the CAST target, etc.).
+        let Some(name) =
+            infer_expression_primitive(&column.expr, Some(&self.program.table_references))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ColumnTypeInfo {
+            declared_name: name.to_string(),
+            array_dimensions: 0,
+            base_type: None,
+            kind: ColumnTypeKind::Builtin,
+        }))
     }
 
     /// Returns the type affinity name of a result column (e.g., "INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC").
@@ -1630,7 +1377,7 @@ impl Statement {
         }
         let column = &self.program.result_columns.get(idx).expect("No column");
         match &column.expr {
-            crate::ast::Expr::Column {
+            turso_parser::ast::Expr::Column {
                 table,
                 column: column_idx,
                 ..
@@ -1664,7 +1411,8 @@ impl Statement {
         let column = &self.program.result_columns.get(idx)?;
         let affinity = translate::expr::get_expr_affinity(
             &column.expr,
-            &translate::expr_context::TableMetadata::new(Some(&self.program.table_references)),
+            Some(&self.program.table_references),
+            None,
         );
         affinity_to_primitive(affinity).map(str::to_string)
     }
@@ -1682,23 +1430,53 @@ impl Statement {
     }
 
     pub fn bind_at(&mut self, index: NonZero<usize>, value: Value) -> Result<()> {
-        // The first push to a Vec makes room for 4 values, also when the
-        // program has one parameter. Thus the first bind makes room for the
-        // parameters of the program only. A clear of the bindings keeps the
-        // room.
-        if self.state.parameters.capacity() == 0 {
-            self.state
-                .parameters
-                .reserve_exact(self.program.parameters.count());
-        }
         self.state.bind_at(index, value)?;
         Ok(())
     }
 
-    /// The value that is bound to the parameter `index`, or NULL when no
-    /// value is bound.
-    pub fn parameter_value(&self, index: NonZero<usize>) -> Value {
-        self.state.get_parameter(index)
+    /// Returns the SQL text with every parameter marker replaced by the
+    /// literal of its currently bound value (NULL when unbound), following
+    /// SQLite's sqlite3_expanded_sql rendering. The text is re-tokenized
+    /// with the lexer — whose token stream partitions the input, emitting
+    /// whitespace and comments as TK_NONE tokens carrying their bytes — so
+    /// string literals, quoted identifiers and comments are never mistaken
+    /// for markers. Each TK_VARIABLE token resolves to its bind index from
+    /// its own text: `?N` carries the number, named markers are looked up
+    /// in the parameter table (the same marker can occur several times),
+    /// and a bare `?` takes one more than the largest number assigned so
+    /// far, which is SQLite's numbering rule.
+    pub fn expanded_sql(&self) -> String {
+        let sql = self.get_sql();
+        let params = &self.program.parameters;
+        let mut out = String::with_capacity(sql.len());
+        let mut max_index = 0usize;
+        for token in turso_parser::lexer::Lexer::new(sql.as_bytes()) {
+            let Ok(token) = token else {
+                // The statement already parsed once, so re-lexing its text
+                // cannot fail; return the unexpanded SQL if it somehow does.
+                return sql.to_string();
+            };
+            if token.token_type == turso_parser::token::TokenType::TK_VARIABLE {
+                let text = String::from_utf8_lossy(token.value);
+                let index = if let Some(digits) = text.strip_prefix('?') {
+                    if digits.is_empty() {
+                        max_index + 1
+                    } else {
+                        digits.parse().unwrap_or(0)
+                    }
+                } else {
+                    params.index(text.as_ref()).map_or(0, |i| i.get())
+                };
+                max_index = max_index.max(index);
+                let value = NonZero::new(index)
+                    .map(|i| self.state.get_parameter(i))
+                    .unwrap_or(Value::Null);
+                append_expanded_literal(&mut out, &value);
+            } else {
+                out.push_str(&String::from_utf8_lossy(token.value));
+            }
+        }
+        out
     }
 
     pub fn clear_bindings(&mut self) {
@@ -1707,7 +1485,6 @@ impl Statement {
 
     pub fn reset(&mut self) -> Result<()> {
         self.reset_internal(None, None, false)
-            .map_err(|error| self.format_error(error))
     }
 
     /// If `Insn::SequenceBeginInnerTx` swapped the connection's mv_tx to
@@ -1717,28 +1494,11 @@ impl Statement {
     /// (so subsequent `commit_dep_counter` walks may wait on it forever)
     /// and the connection's mv_tx points to a dead tx, breaking the
     /// next statement that runs on the connection.
-    fn rollback_pending_fresh_tx_if_needed(&mut self) {
-        let Some((db, concurrent)) = self.state.pending_fresh_tx.take() else {
-            return;
-        };
-        if self.has_returned_row {
-            return;
-        }
-        let conn = self.connection.clone();
-        if let Some(mv_store) = conn.mv_store_for_db(db) {
-            if let Some((tx_id, _)) = conn.get_mv_tx_for_db(db) {
-                mv_store.rollback_tx(tx_id, self.pager.clone(), &conn, db);
-                self.pager.end_read_tx();
-            }
-        }
-        conn.set_tx_state(TransactionState::Pending { concurrent });
-    }
-
     fn cleanup_orphaned_seq_inner_tx(&mut self) {
         let Some(pending) = self.state.sequence_inner_tx_pending.take() else {
             return;
         };
-        let conn = self.connection.clone();
+        let conn = self.program.connection.clone();
         let Some(mv_store) = conn.mv_store_for_db(pending.db) else {
             return;
         };
@@ -1762,7 +1522,7 @@ impl Statement {
         self.state.sequence_inner_commit = None;
     }
 
-    pub(crate) fn reset_best_effort(&mut self) {
+    pub fn reset_best_effort(&mut self) {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.reset())) {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
@@ -1774,17 +1534,11 @@ impl Statement {
         }
     }
 
-    /// Sets the number of trigger and foreign key action programs that execute
-    /// this statement, one inside the other.
-    pub(crate) fn set_subprogram_depth(&mut self, depth: usize) {
-        self.state.subprogram_depth = depth;
-    }
-
     /// Lightweight reset for reusing a cached subprogram statement.
     /// Skips transaction handling and abort(): the caller (op_program) has
     /// already handled trigger execution tracking. Only resets ProgramState
     /// fields so the subprogram can run again from the beginning.
-    pub(crate) fn reset_for_subprogram_reuse(&mut self) {
+    pub fn reset_for_subprogram_reuse(&mut self) {
         self.cleanup_orphaned_seq_inner_tx();
         self.state.reset(None, None);
         self.state
@@ -1832,7 +1586,6 @@ impl Statement {
             }
         }
 
-        let mut statement_failed = false;
         if self.state.execution_state.is_running() {
             if self.query_mode == QueryMode::Normal
                 && self.program.change_cnt_on
@@ -1847,11 +1600,9 @@ impl Statement {
                     match vdbe::execute::halt(
                         &self.program,
                         &mut self.state,
-                        &self.connection,
                         &self.pager,
                         0,
                         "",
-                        crate::vdbe::insn::HaltAction::ABORT,
                         None,
                     ) {
                         Ok(vdbe::execute::InsnFunctionStepResult::Done) => {
@@ -1881,8 +1632,7 @@ impl Statement {
                             break;
                         }
                         Ok(vdbe::execute::InsnFunctionStepResult::Row)
-                        | Ok(vdbe::execute::InsnFunctionStepResult::Step)
-                        | Ok(vdbe::execute::InsnFunctionStepResult::Interrupt) => {
+                        | Ok(vdbe::execute::InsnFunctionStepResult::Step) => {
                             capture_reset_error(
                                 &mut reset_error,
                                 LimboError::InternalError(
@@ -1895,10 +1645,8 @@ impl Statement {
                     }
                 }
 
-                statement_failed = !halt_completed;
                 if !halt_completed {
                     if let Err(abort_err) = self.program.abort(
-                        &self.connection,
                         &self.pager,
                         reset_error.as_ref(),
                         &mut self.state,
@@ -1916,9 +1664,7 @@ impl Statement {
                 // yielded a Row (DML still in progress or hit Busy/error), or a
                 // write statement without RETURNING. Rollback to avoid committing
                 // partial DML or silently retrying after transient errors (Busy).
-                statement_failed = self.state.is_active_write;
                 if let Err(abort_err) = self.program.abort(
-                    &self.connection,
                     &self.pager,
                     None,
                     &mut self.state,
@@ -1934,7 +1680,6 @@ impl Statement {
         } else {
             // Statement not running (Done/Failed/Init) — cleanup only.
             if let Err(abort_err) = self.program.abort(
-                &self.connection,
                 &self.pager,
                 None,
                 &mut self.state,
@@ -1952,6 +1697,7 @@ impl Statement {
         // clears the flag.
         if self.state.is_active_write {
             let previous = self
+                .program
                 .connection
                 .n_active_writes
                 .fetch_sub(1, Ordering::SeqCst);
@@ -1962,9 +1708,8 @@ impl Statement {
             self.state.is_active_write = false;
         }
         if self.counted_as_active_root && !preserve_active_root_count {
-            self.release_active_root_if_counted(statement_failed);
+            self.release_active_root_if_counted();
         }
-        self.state.stop_counting_as_reader(&self.connection);
         self.cleanup_orphaned_seq_inner_tx();
         self.state.reset(max_registers, max_cursors);
         self.busy = false;
@@ -1990,11 +1735,6 @@ impl Statement {
         self.busy
     }
 
-    /// True once [Self::step] has returned a [StepResult::Row] since the last reset.
-    pub fn has_returned_row(&self) -> bool {
-        self.has_returned_row
-    }
-
     /// Internal method to get IO from a statement.
     /// Used by select internal crate
     ///
@@ -2005,48 +1745,294 @@ impl Statement {
     }
 }
 
+/// Appends `value` to `out` as a SQL literal, the way SQLite renders bound
+/// parameters into expanded SQL: NULL, decimal integers, floats, single-quoted
+/// text with embedded quotes doubled, and x'..' hex blobs.
+///
+/// This deliberately does not reuse Value::exec_quote: SQLite's quote() and
+/// its expanded-SQL rendering differ (quote() emits X'..' uppercase blobs and
+/// truncates text at an embedded NUL; expanded SQL emits x'..' lowercase).
+fn append_expanded_literal(out: &mut String, value: &Value) {
+    use std::fmt::Write;
+    match value {
+        Value::Null => out.push_str("NULL"),
+        Value::Text(t) => {
+            out.push('\'');
+            for ch in t.as_str().chars() {
+                if ch == '\'' {
+                    out.push('\'');
+                }
+                out.push(ch);
+            }
+            out.push('\'');
+        }
+        Value::Blob(b) => {
+            out.push_str("x'");
+            for byte in b.iter() {
+                let _ = write!(out, "{byte:02x}");
+            }
+            out.push('\'');
+        }
+        other => {
+            let _ = write!(out, "{other}");
+        }
+    }
+}
+
 impl Drop for Statement {
     fn drop(&mut self) {
         // Keep helper statements nested while drop-time reset/abort cleanup runs.
         // That cleanup consults `is_nested_stmt()` to decide whether top-level
         // transaction/savepoint finalization belongs to this statement or to its
         // parent, so we release the nested guard only after reset completes.
-        if self.stepped {
-            self.reset_best_effort();
-        }
+        self.reset_best_effort();
         if self.nested_guard_active {
-            self.connection.end_nested();
+            self.program.connection.end_nested();
             self.nested_guard_active = false;
         }
-    }
-}
-
-/// The uppercase primitive name (`"INTEGER"`, `"REAL"`, `"NUMERIC"`, `"TEXT"`) that
-/// [`Statement::get_column_inferred_type`] reports for an expression with this
-/// affinity. `Blob` gives None because it is SQLite's "no affinity", not a usable
-/// wire type.
-fn affinity_to_primitive(affinity: crate::vdbe::affinity::Affinity) -> Option<&'static str> {
-    use crate::vdbe::affinity::Affinity;
-    match affinity {
-        Affinity::Integer => Some("INTEGER"),
-        Affinity::Real => Some("REAL"),
-        Affinity::Numeric => Some("NUMERIC"),
-        Affinity::Text => Some("TEXT"),
-        Affinity::Blob | Affinity::None => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SqliteDialect;
+    use crate::{Database, DatabaseOpts, MemoryIO, OpenFlags, IO};
 
-    /// Callers move a `Statement` by value while they build it and wrap it,
-    /// and every copy is a stack slot in the caller's frame. Those frames stay
-    /// on the stack while statements are prepared, so a large `Statement`
-    /// overflows small coroutine stacks. Each move also copies all the bytes
-    /// of the statement.
+    fn open_test_connection() -> crate::Result<Arc<crate::Connection>> {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file_with_flags(
+            io,
+            ":memory:",
+            OpenFlags::Create,
+            DatabaseOpts::new(),
+            None,
+            Arc::new(SqliteDialect),
+        )?;
+        db.connect()
+    }
+
     #[test]
-    fn statement_stays_small() {
-        assert!(std::mem::size_of::<Statement>() <= 256);
+    fn test_expanded_sql() {
+        let conn = open_test_connection().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT ?1, :nm, ':nm' /* ? */, -- ?\n?")
+            .unwrap();
+
+        // Unbound parameters render as NULL; markers inside string
+        // literals and comments are untouched.
+        assert_eq!(
+            stmt.expanded_sql(),
+            "SELECT NULL, NULL, ':nm' /* ? */, -- ?\nNULL"
+        );
+
+        stmt.bind_at(1.try_into().unwrap(), Value::from_i64(42))
+            .unwrap();
+        let nm = stmt.parameter_index(":nm").unwrap();
+        stmt.bind_at(nm, Value::build_text("it's")).unwrap();
+        stmt.bind_at(3.try_into().unwrap(), Value::from_slice(&[1, 2]).unwrap())
+            .unwrap();
+        assert_eq!(
+            stmt.expanded_sql(),
+            "SELECT 42, 'it''s', ':nm' /* ? */, -- ?\nx'0102'"
+        );
+
+        // Bindings survive reset; clear_bindings reverts them to NULL.
+        stmt.reset().unwrap();
+        assert_eq!(
+            stmt.expanded_sql(),
+            "SELECT 42, 'it''s', ':nm' /* ? */, -- ?\nx'0102'"
+        );
+        stmt.clear_bindings();
+        assert_eq!(
+            stmt.expanded_sql(),
+            "SELECT NULL, NULL, ':nm' /* ? */, -- ?\nNULL"
+        );
+
+        // A marker can occur several times and renders its value at every
+        // occurrence; a bare ? after ?2 takes index 3.
+        let mut stmt = conn.prepare("SELECT ?2, :a, ?2, ?").unwrap();
+        stmt.bind_at(2.try_into().unwrap(), Value::from_i64(7))
+            .unwrap();
+        stmt.bind_at(3.try_into().unwrap(), Value::build_text("x"))
+            .unwrap();
+        stmt.bind_at(4.try_into().unwrap(), Value::from_i64(9))
+            .unwrap();
+        assert_eq!(stmt.expanded_sql(), "SELECT 7, 'x', 7, 9");
+    }
+
+    #[test]
+    fn test_tcl_style_parameter_names_bind_and_expand() {
+        // The TCL binding passes namespace-qualified variables ($::x,
+        // $ns::y) and array elements ($arr(k)) as parameter names. Each
+        // spelling is one parameter, found by its full text, and expanded
+        // SQL — which re-lexes the statement text — sees the same markers
+        // the parse did, so the bound values land in the right places.
+        let conn = open_test_connection().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT $::x, $ns::y, $arr(k), $::x, '$::x'")
+            .unwrap();
+        let x = stmt.parameter_index("$::x").unwrap();
+        let y = stmt.parameter_index("$ns::y").unwrap();
+        let k = stmt.parameter_index("$arr(k)").unwrap();
+        assert_eq!(stmt.parameters_count(), 3);
+        stmt.bind_at(x, Value::from_i64(1)).unwrap();
+        stmt.bind_at(y, Value::build_text("two")).unwrap();
+        stmt.bind_at(k, Value::from_i64(3)).unwrap();
+
+        assert_eq!(stmt.expanded_sql(), "SELECT 1, 'two', 3, 1, '$::x'");
+        let rows = stmt.run_collect_rows().unwrap();
+        assert_eq!(
+            rows,
+            vec![vec![
+                Value::from_i64(1),
+                Value::build_text("two"),
+                Value::from_i64(3),
+                Value::from_i64(1),
+                Value::build_text("$::x"),
+            ]]
+        );
+    }
+
+    #[test]
+    fn test_metrics_persist_across_reset() {
+        let conn = open_test_connection().unwrap();
+        conn.execute("CREATE TABLE t(x)").unwrap();
+        conn.metrics.write().reset();
+
+        let mut stmt = conn.prepare("INSERT INTO t VALUES (1)").unwrap();
+        stmt.run_ignore_rows().unwrap();
+        assert_eq!(stmt.metrics().rows_written, 1);
+
+        stmt.reset().unwrap();
+        assert_eq!(stmt.metrics().rows_written, 1);
+
+        stmt.run_ignore_rows().unwrap();
+        assert_eq!(stmt.metrics().rows_written, 2);
+
+        stmt.reset_metrics();
+        assert_eq!(stmt.metrics().rows_written, 0);
+    }
+
+    #[test]
+    fn test_seek_metrics_separate_index_and_table_work() {
+        let conn = open_test_connection().unwrap();
+        conn.execute("CREATE TABLE t(a, b)").unwrap();
+        conn.execute("CREATE INDEX t_a ON t(a)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)")
+            .unwrap();
+
+        let mut stmt = conn.prepare("SELECT b FROM t WHERE a = 2").unwrap();
+        stmt.run_collect_rows().unwrap();
+        let metrics = stmt.metrics();
+
+        assert_eq!(metrics.btree_seeks, 2);
+        assert_eq!(metrics.btree_table_seeks, 1);
+        assert_eq!(metrics.btree_index_seeks, 1);
+        assert_eq!(metrics.btree_deferred_seeks, 1);
+    }
+
+    #[test]
+    fn test_correlated_subquery_runs_after_selective_join() {
+        let conn = open_test_connection().unwrap();
+        conn.execute("CREATE TABLE outer_rows(id INTEGER PRIMARY KEY, allowed_id INTEGER)")
+            .unwrap();
+        conn.execute("CREATE TABLE allowed(id INTEGER PRIMARY KEY, enabled INTEGER)")
+            .unwrap();
+        conn.execute("CREATE TABLE inner_rows(outer_id INTEGER, value INTEGER)")
+            .unwrap();
+        conn.execute("CREATE INDEX inner_outer_id ON inner_rows(outer_id)")
+            .unwrap();
+        conn.execute("INSERT INTO allowed VALUES (1, 0), (2, 1)")
+            .unwrap();
+        conn.execute("INSERT INTO outer_rows VALUES (1, 1), (2, 1), (3, 2)")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO inner_rows
+             SELECT id, CASE WHEN id = 3 THEN 0 ELSE id END FROM outer_rows",
+        )
+        .unwrap();
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT o.id
+                 FROM outer_rows o CROSS JOIN allowed a
+                 WHERE a.id = o.allowed_id
+                   AND a.enabled = 1
+                   AND EXISTS (
+                       SELECT 1 FROM inner_rows i
+                       WHERE i.outer_id = o.id AND i.value <> o.id
+                   )",
+            )
+            .unwrap();
+        let rows = stmt.run_collect_rows().unwrap();
+
+        assert_eq!(rows, vec![vec![Value::from_i64(3)]]);
+        assert_eq!(stmt.metrics().btree_index_seeks, 1);
+    }
+
+    #[test]
+    fn test_run_with_row_callback_nonblock_collects_all_rows() {
+        let conn = open_test_connection().unwrap();
+        conn.execute("CREATE TABLE t(x)").unwrap();
+        conn.execute("INSERT INTO t VALUES (1), (2), (3), (4), (5)")
+            .unwrap();
+
+        let io = conn.db.io.clone();
+        let mut stmt = conn.prepare("SELECT x FROM t ORDER BY x").unwrap();
+
+        // Drive the non-blocking runner via the IOResult loop, exactly as a
+        // state-machine caller would: collect into an accumulator that persists
+        // across yields and wait on each yielded completion.
+        let mut collected: Vec<i64> = Vec::new();
+        loop {
+            let res = stmt
+                .run_with_row_callback_nonblock(|row| {
+                    collected.push(row.get::<i64>(0)?);
+                    Ok(())
+                })
+                .unwrap();
+            match res {
+                crate::IOResult::Done(()) => break,
+                crate::IOResult::IO(c) => c.wait(io.as_ref()).unwrap(),
+            }
+        }
+        assert_eq!(collected, vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn test_run_ignore_rows_nonblock_completes() {
+        let conn = open_test_connection().unwrap();
+        conn.execute("CREATE TABLE t(x)").unwrap();
+
+        let io = conn.db.io.clone();
+        let mut stmt = conn.prepare("INSERT INTO t VALUES (1), (2)").unwrap();
+        loop {
+            match stmt.run_ignore_rows_nonblock().unwrap() {
+                crate::IOResult::Done(()) => break,
+                crate::IOResult::IO(c) => c.wait(io.as_ref()).unwrap(),
+            }
+        }
+        assert_eq!(stmt.metrics().rows_written, 2);
+    }
+
+    #[test]
+    fn test_metrics_include_subprogram_writes() {
+        let conn = open_test_connection().unwrap();
+        conn.execute("CREATE TABLE src(x)").unwrap();
+        conn.execute("CREATE TABLE log(x)").unwrap();
+        conn.execute(
+            "CREATE TRIGGER src_log AFTER INSERT ON src BEGIN INSERT INTO log VALUES (new.x); END",
+        )
+        .unwrap();
+
+        let mut stmt = conn.prepare("INSERT INTO src VALUES (1), (2)").unwrap();
+        stmt.run_ignore_rows().unwrap();
+
+        assert_eq!(
+            stmt.metrics().rows_written,
+            6,
+            "cumulative metrics should include root and trigger writes"
+        );
     }
 }

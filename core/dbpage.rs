@@ -1,15 +1,14 @@
-use crate::ast;
 use crate::storage::pager::Pager;
 use crate::sync::Arc;
 use crate::sync::RwLock;
 use crate::util::IOExt;
-use crate::vtab::{column_definition, InternalVirtualTable, InternalVirtualTableCursor};
+use crate::vtab::{InternalVirtualTable, InternalVirtualTableCursor};
 use crate::{Connection, LimboError, Result, Value};
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
 
-pub(crate) const DBPAGE_TABLE_NAME: &str = "sqlite_dbpage";
+pub const DBPAGE_TABLE_NAME: &str = "sqlite_dbpage";
 
 #[derive(Debug)]
 pub struct DbPageTable;
@@ -31,25 +30,8 @@ impl InternalVirtualTable for DbPageTable {
         DBPAGE_TABLE_NAME.to_string()
     }
 
-    fn columns(&self) -> Vec<ast::ColumnDefinition> {
-        let mut pgno = column_definition("pgno", "INTEGER");
-        pgno.constraints.push(ast::NamedColumnConstraint {
-            name: None,
-            constraint: ast::ColumnConstraint::PrimaryKey {
-                order: None,
-                conflict_clause: None,
-                auto_increment: false,
-            },
-        });
-        vec![
-            pgno,
-            column_definition("data", "BLOB"),
-            column_definition("schema", "HIDDEN"),
-        ]
-    }
-
-    fn superuser_only(&self) -> bool {
-        true
+    fn sql(&self) -> String {
+        "CREATE TABLE sqlite_dbpage(pgno INTEGER PRIMARY KEY, data BLOB, schema HIDDEN)".to_string()
     }
 
     fn open(&self, conn: Arc<Connection>) -> Result<Arc<RwLock<dyn InternalVirtualTableCursor>>> {
@@ -114,7 +96,7 @@ impl InternalVirtualTable for DbPageTable {
     }
 }
 
-struct DbPageCursor {
+pub struct DbPageCursor {
     pager: Arc<Pager>,
     pgno: i64,
     mx_pgno: i64,

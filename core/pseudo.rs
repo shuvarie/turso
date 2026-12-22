@@ -13,7 +13,7 @@ impl PseudoCursor {
     }
 
     #[inline]
-    pub(crate) fn content_reg(&self) -> usize {
+    pub fn content_reg(&self) -> usize {
         self.content_reg
     }
 }

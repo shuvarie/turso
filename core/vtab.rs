@@ -1,31 +1,25 @@
-use crate::alloc::{TryClone, TursoAllocExt, TursoTryWithCapacityExt, TursoVecExt};
-use crate::ast;
 use crate::pragma::{PragmaVirtualTable, PragmaVirtualTableCursor};
-use crate::schema::{Column, FromDefinitionFlags};
+use crate::schema::Column;
 use crate::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use crate::sync::{Arc, RwLock, Weak};
-use crate::types::IOResultOr;
-use crate::vdbe::Register;
-use crate::{Connection, IOResult, LimboError, SymbolTable, Value};
+use crate::util::columns_from_create_table_body;
+use crate::{Connection, LimboError, SymbolTable, Value};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind, VTabModuleImpl};
+use turso_parser::{ast, parser::Parser};
 
 #[derive(Debug, Clone)]
 pub(crate) enum VirtualTableType {
     Pragma(PragmaVirtualTable),
-    External(crate::ext::ExtensionTable),
+    External(ExtVirtualTable),
     Internal(Arc<RwLock<dyn InternalVirtualTable>>),
-    /// A typed dialect's function call in FROM, such as `SELECT * FROM generate_series(1, 3)`.
-    Function(Arc<FunctionScan>),
 }
 
 #[derive(Clone, Debug)]
 pub struct VirtualTable {
     pub(crate) name: String,
-    pub columns: Vec<Column>,
-    /// Whether the columns have the types that their declarations name, as the columns of a STRICT table do.
-    pub(crate) strict: bool,
+    pub(crate) columns: Vec<Column>,
     pub(crate) kind: VTabKind,
     pub(crate) vtab_type: VirtualTableType,
     // identifier to tie a cursor to a specific instantiated virtual table instance
@@ -34,9 +28,7 @@ pub struct VirtualTable {
     pub(crate) is_droppable: bool,
     // Whether this virtual table is safe to use from within triggers and views.
     // Corresponds to SQLite's SQLITE_VTAB_INNOCUOUS flag.
-    pub innocuous: bool,
-    /// The rules that compare the names of the columns.
-    pub(crate) ident_rules: &'static dyn crate::schema::ident::IdentRules,
+    pub(crate) innocuous: bool,
 }
 
 impl VirtualTable {
@@ -47,167 +39,105 @@ impl VirtualTable {
         match &self.vtab_type {
             VirtualTableType::Pragma(_) => true,
             VirtualTableType::External(table) => table.readonly(),
-            VirtualTableType::Internal(_) | VirtualTableType::Function(_) => true,
+            VirtualTableType::Internal(_) => true,
         }
     }
 
     /// Wrap an `InternalVirtualTable` implementation so it can appear in a
     /// `Schema`'s catalog. The table's `name()` becomes the catalog name and
-    /// its `columns()` give the column metadata.
-    pub(crate) fn wrap_internal_table<T>(
-        table: T,
-        ident_rules: &'static dyn crate::schema::ident::IdentRules,
-    ) -> crate::Result<Arc<VirtualTable>>
+    /// its `sql()` is parsed to derive the column metadata. Returns an error
+    /// if the SQL string is not a valid `CREATE TABLE` statement.
+    pub(crate) fn wrap_internal_table<T>(table: T) -> crate::Result<Arc<VirtualTable>>
     where
         T: InternalVirtualTable + 'static,
     {
         let name = table.name();
-        let columns = table.columns();
+        let sql = table.sql();
         Ok(Arc::new(Self::new_internal(
             name,
-            &columns,
+            sql,
             VTabKind::TableValuedFunction,
             Arc::new(RwLock::new(table)),
-            ident_rules,
         )?))
     }
 
     /// Build a virtual table around an [`InternalVirtualTable`]
-    /// implementation. Schema dialects use this to construct catalog tables
-    /// (e.g. a `pg_catalog` surface) with a non-table-valued-function kind
-    /// and install them through [`crate::dialect::Dialect::schema_builder`].
-    fn new_internal(
+    /// implementation. `sql` must be a `CREATE TABLE` statement; it is
+    /// parsed to derive the column metadata. Schema dialects use this to
+    /// construct catalog tables (e.g. a `pg_catalog` surface) with a
+    /// non-table-valued-function kind and install them through
+    /// [`crate::dialect::Dialect::register_catalog`].
+    pub fn new_internal(
         name: String,
-        columns: &[ast::ColumnDefinition],
+        sql: String,
         kind: VTabKind,
         table: Arc<RwLock<dyn InternalVirtualTable>>,
-        ident_rules: &'static dyn crate::schema::ident::IdentRules,
     ) -> crate::Result<Self> {
         Ok(VirtualTable {
-            columns: Self::columns_from_definitions(&name, columns, None)?,
             name,
-            strict: false,
+            columns: Self::resolve_columns(sql)?,
             kind,
             vtab_type: VirtualTableType::Internal(table),
             vtab_id: 0,
             is_droppable: false,
             innocuous: true,
-            ident_rules,
         })
     }
 
-    pub(crate) fn function(
-        dialect: &dyn crate::dialect::Dialect,
-        name: &str,
-        syms: &SymbolTable,
-    ) -> crate::Result<Arc<VirtualTable>> {
-        Self::function_of_module(dialect, name, syms.vtab_modules.get(name))
-    }
-
-    /// The overlay of the stored table `name`: a table-valued function of
-    /// `module` that has the name of the table. See
-    /// [`crate::OpenOptions::table_overlay`].
-    pub(crate) fn overlay(
-        dialect: &dyn crate::dialect::Dialect,
-        name: &str,
-        module: &Arc<crate::ext::VTabImpl>,
-    ) -> crate::Result<Arc<VirtualTable>> {
-        Self::function_of_module(dialect, name, Some(module))
-    }
-
-    fn function_of_module(
-        dialect: &dyn crate::dialect::Dialect,
-        name: &str,
-        module: Option<&Arc<crate::ext::VTabImpl>>,
-    ) -> crate::Result<Arc<VirtualTable>> {
+    pub(crate) fn function(name: &str, syms: &SymbolTable) -> crate::Result<Arc<VirtualTable>> {
+        let module = syms.vtab_modules.get(name);
         let (vtab_type, schema) = if module.is_some() {
-            crate::ext::create_virtual_table(
-                name,
-                module,
-                Vec::new(),
-                VTabKind::TableValuedFunction,
-            )?
+            ExtVirtualTable::create(name, module, Vec::new(), VTabKind::TableValuedFunction)
+                .map(|(vtab, columns)| (VirtualTableType::External(vtab), columns))?
         } else {
             return Err(LimboError::ParseError(format!(
                 "No such table-valued function: {name}"
             )));
         };
 
-        let (columns, strict) = Self::resolve_columns(dialect, name, schema)?;
         let vtab = VirtualTable {
             name: name.to_owned(),
-            columns,
-            strict,
+            columns: Self::resolve_columns(schema)?,
             kind: VTabKind::TableValuedFunction,
             vtab_type,
             vtab_id: 0,
             is_droppable: false,
-            innocuous: module.is_some_and(|module| module.implementation.innocuous()),
-            ident_rules: dialect.ident_rules(),
+            innocuous: false,
         };
         Ok(Arc::new(vtab))
-    }
-
-    /// Whether the overlay has the columns of `stored`, its stored table: the
-    /// same names in the same order, and after them only HIDDEN columns.
-    /// See [`crate::OpenOptions::table_overlay`].
-    pub(crate) fn has_columns_of(&self, stored: &crate::schema::BTreeTable) -> bool {
-        let stored_columns = stored.columns();
-        self.columns.len() >= stored_columns.len()
-            && self
-                .columns
-                .iter()
-                .zip(stored_columns)
-                .all(|(overlay, stored)| overlay.name.eq_ignore_ascii_case(&stored.name))
-            && self.columns[stored_columns.len()..]
-                .iter()
-                .all(|column| column.hidden())
     }
 
     pub fn table(
-        dialect: &dyn crate::dialect::Dialect,
         tbl_name: Option<&str>,
         module_name: &str,
-        args: Vec<Value>,
+        args: Vec<turso_ext::Value>,
         syms: &SymbolTable,
     ) -> crate::Result<Arc<VirtualTable>> {
         let module = syms.vtab_modules.get(module_name);
-        let (vtab_type, schema) =
-            crate::ext::create_virtual_table(module_name, module, args, VTabKind::VirtualTable)?;
-        let table_name = tbl_name.unwrap_or(module_name);
-        let (columns, strict) = Self::resolve_columns(dialect, table_name, schema)?;
+        let (table, schema) =
+            ExtVirtualTable::create(module_name, module, args, VTabKind::VirtualTable)?;
         let vtab = VirtualTable {
-            name: table_name.to_owned(),
-            columns,
-            strict,
+            name: tbl_name.unwrap_or(module_name).to_owned(),
+            columns: Self::resolve_columns(schema)?,
             kind: VTabKind::VirtualTable,
-            vtab_type,
+            vtab_type: VirtualTableType::External(table),
             vtab_id: VTAB_ID_COUNTER.fetch_add(1, Ordering::Acquire),
             is_droppable: true,
-            innocuous: module.is_some_and(|module| module.implementation.innocuous()),
-            ident_rules: dialect.ident_rules(),
+            innocuous: false,
         };
         Ok(Arc::new(vtab))
     }
 
-    fn resolve_columns(
-        dialect: &(impl crate::dialect::Dialect + ?Sized),
-        table: &str,
-        schema: String,
-    ) -> crate::Result<(Vec<Column>, bool)> {
-        if let ast::Cmd::Stmt(ast::Stmt::CreateTable {
-            body:
-                ast::CreateTableBody::ColumnsAndConstraints {
-                    columns, options, ..
-                },
-            ..
-        }) = crate::dialect::parse_statement(dialect, &schema)?.ok_or_else(|| {
-            LimboError::ParseError("Failed to parse schema from virtual table module".to_string())
-        })? {
-            Ok((
-                Self::columns_from_definitions(table, &columns, dialect.typer(None))?,
-                options.contains_strict(),
-            ))
+    pub(crate) fn resolve_columns(schema: String) -> crate::Result<Vec<Column>> {
+        let mut parser = Parser::new(schema.as_bytes());
+        if let ast::Cmd::Stmt(ast::Stmt::CreateTable { body, .. }) =
+            parser.next_cmd()?.ok_or_else(|| {
+                LimboError::ParseError(
+                    "Failed to parse schema from virtual table module".to_string(),
+                )
+            })?
+        {
+            columns_from_create_table_body(&body)
         } else {
             Err(LimboError::ParseError(
                 "Failed to parse schema from virtual table module".to_string(),
@@ -215,79 +145,7 @@ impl VirtualTable {
         }
     }
 
-    /// The columns that `definitions` of the table `table` declare. With a typer, a column with
-    /// a SQLite type name that the dialect does not have is an error.
-    pub(crate) fn columns_from_definitions(
-        table: &str,
-        definitions: &[ast::ColumnDefinition],
-        typer: Option<&dyn crate::dialect::DialectTyper>,
-    ) -> crate::Result<Vec<Column>> {
-        // A table keeps its columns for as long as the schema has it. A collect
-        // of results does not know the length: the list has room for at least
-        // four columns, and doubles its room when it is full.
-        let mut columns: Vec<Column> = Vec::new();
-        columns.try_reserve_exact(definitions.len())?;
-        for definition in definitions {
-            // The room is reserved, so the push does not allocate.
-            // A virtual table column has a built-in type, so no search path is needed.
-            let typing = crate::schema::ColumnTyping {
-                typer,
-                search_order: &[],
-                usage_role: &crate::UsageRole::none(),
-            };
-            let mut column = if typer.is_some() {
-                // HIDDEN marks the column and is not part of the type name, so strip it before
-                // the typer sees it.
-                let hidden = definition.col_type.as_ref().is_some_and(|col_type| {
-                    col_type
-                        .name
-                        .split(' ')
-                        .any(|word| word.eq_ignore_ascii_case("HIDDEN"))
-                });
-                let mut definition = definition.clone();
-                if let Some(col_type) = definition.col_type.as_mut() {
-                    col_type.name = col_type
-                        .name
-                        .split(' ')
-                        .filter(|word| !word.eq_ignore_ascii_case("HIDDEN"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                }
-                let mut column = Column::from_definition(
-                    &definition,
-                    FromDefinitionFlags::empty(),
-                    false,
-                    typing,
-                )
-                .map_err(|error| {
-                            LimboError::NotSupported(format!(
-                                "the dialect cannot type column \"{}\" of virtual table \"{table}\": {error}",
-                                definition.col_name.as_str()
-                            ))
-                        })?;
-                column.set_hidden(hidden);
-                column
-            } else {
-                // SQLite reads the affinity from the declared type with HIDDEN in it.
-                Column::from_definition(definition, FromDefinitionFlags::empty(), false, typing)?
-            };
-            // The module sets each rowid, so no virtual table column is a rowid alias.
-            column.set_rowid_alias(false);
-            columns.push(column);
-        }
-        // Like SQLite, HIDDEN marks the column and is not part of its declared type.
-        for column in columns.iter_mut().filter(|column| column.hidden()) {
-            column.ty_str = column
-                .ty_str
-                .split(' ')
-                .filter(|word| !word.eq_ignore_ascii_case("HIDDEN"))
-                .collect::<Vec<_>>()
-                .join(" ");
-        }
-        Ok(columns)
-    }
-
-    pub fn open(&self, conn: Arc<Connection>) -> crate::Result<VirtualTableCursor> {
+    pub(crate) fn open(&self, conn: Arc<Connection>) -> crate::Result<VirtualTableCursor> {
         match &self.vtab_type {
             VirtualTableType::Pragma(table) => {
                 Ok(VirtualTableCursor::new_pragma(table.open(conn)?))
@@ -298,31 +156,22 @@ impl VirtualTable {
             VirtualTableType::Internal(table) => {
                 Ok(VirtualTableCursor::new_internal(table.read().open(conn)?))
             }
-            VirtualTableType::Function(scan) => Ok(VirtualTableCursor::new_function(
-                FunctionScanCursor::new(scan.clone(), conn),
-            )),
         }
     }
 
-    pub(crate) fn update(
-        &self,
-        args: &[Value],
-        state: &mut crate::native_ext::ExtensionState,
-    ) -> IOResultOr<Option<i64>> {
+    pub(crate) fn update(&self, args: &[Value]) -> crate::Result<Option<i64>> {
         match &self.vtab_type {
-            VirtualTableType::Pragma(_) => Err(LimboError::ReadOnly.into()),
-            VirtualTableType::External(table) => table.update(args, state),
-            VirtualTableType::Internal(_) | VirtualTableType::Function(_) => {
-                Err(LimboError::ReadOnly.into())
-            }
+            VirtualTableType::Pragma(_) => Err(LimboError::ReadOnly),
+            VirtualTableType::External(table) => table.update(args),
+            VirtualTableType::Internal(_) => Err(LimboError::ReadOnly),
         }
     }
 
-    pub fn destroy(&self) -> crate::Result<()> {
+    pub(crate) fn destroy(&self) -> crate::Result<()> {
         match &self.vtab_type {
             VirtualTableType::Pragma(_) => Ok(()),
             VirtualTableType::External(table) => table.destroy(),
-            VirtualTableType::Internal(_) | VirtualTableType::Function(_) => Ok(()),
+            VirtualTableType::Internal(_) => Ok(()),
         }
     }
 
@@ -335,9 +184,6 @@ impl VirtualTable {
             VirtualTableType::Pragma(table) => table.best_index(constraints),
             VirtualTableType::External(table) => table.best_index(constraints, order_by),
             VirtualTableType::Internal(table) => table.read().best_index(constraints, order_by),
-            VirtualTableType::Function(_) => {
-                unreachable!("the planner keeps the arguments of a function in FROM")
-            }
         }
     }
 
@@ -347,11 +193,9 @@ impl VirtualTable {
                 "Pragma virtual tables do not support transactions".to_string(),
             )),
             VirtualTableType::External(table) => table.begin(),
-            VirtualTableType::Internal(_) | VirtualTableType::Function(_) => {
-                Err(LimboError::ExtensionError(
-                    "Internal virtual tables currently do not support transactions".to_string(),
-                ))
-            }
+            VirtualTableType::Internal(_) => Err(LimboError::ExtensionError(
+                "Internal virtual tables currently do not support transactions".to_string(),
+            )),
         }
     }
 
@@ -361,11 +205,9 @@ impl VirtualTable {
                 "Pragma virtual tables do not support transactions".to_string(),
             )),
             VirtualTableType::External(table) => table.commit(),
-            VirtualTableType::Internal(_) | VirtualTableType::Function(_) => {
-                Err(LimboError::ExtensionError(
-                    "Internal virtual tables currently do not support transactions".to_string(),
-                ))
-            }
+            VirtualTableType::Internal(_) => Err(LimboError::ExtensionError(
+                "Internal virtual tables currently do not support transactions".to_string(),
+            )),
         }
     }
 
@@ -375,11 +217,9 @@ impl VirtualTable {
                 "Pragma virtual tables do not support transactions".to_string(),
             )),
             VirtualTableType::External(table) => table.rollback(),
-            VirtualTableType::Internal(_) | VirtualTableType::Function(_) => {
-                Err(LimboError::ExtensionError(
-                    "Internal virtual tables currently do not support transactions".to_string(),
-                ))
-            }
+            VirtualTableType::Internal(_) => Err(LimboError::ExtensionError(
+                "Internal virtual tables currently do not support transactions".to_string(),
+            )),
         }
     }
 
@@ -389,65 +229,45 @@ impl VirtualTable {
                 "Pragma virtual tables do not support renaming".to_string(),
             )),
             VirtualTableType::External(table) => table.rename(new_name),
-            VirtualTableType::Internal(_) | VirtualTableType::Function(_) => {
-                Err(LimboError::ExtensionError(
-                    "Internal virtual tables currently do not support renaming".to_string(),
-                ))
-            }
+            VirtualTableType::Internal(_) => Err(LimboError::ExtensionError(
+                "Internal virtual tables currently do not support renaming".to_string(),
+            )),
         }
     }
 }
 
 enum VirtualTableCursorInner {
     Pragma(Box<PragmaVirtualTableCursor>),
-    External(crate::ext::ExtensionCursor),
+    External(ExtVirtualTableCursor),
     Internal(Arc<RwLock<dyn InternalVirtualTableCursor>>),
-    /// A function in FROM. Its code can wait for IO, which an
-    /// [InternalVirtualTableCursor] cannot.
-    Function(Box<FunctionScanCursor>),
 }
 
 pub struct VirtualTableCursor {
     inner: VirtualTableCursorInner,
     null_flag: bool,
-    /// The vector that [Self::filter] lends the argument values to an internal
-    /// cursor in. The cursor keeps it, so that a filter for each row of an
-    /// outer loop does not allocate.
-    filter_args: crate::alloc::Vec<Value>,
 }
 
 crate::assert::assert_send_sync!(VirtualTableCursor);
 
 impl VirtualTableCursor {
-    fn new_pragma(cursor: PragmaVirtualTableCursor) -> Self {
+    pub(crate) fn new_pragma(cursor: PragmaVirtualTableCursor) -> Self {
         Self {
             inner: VirtualTableCursorInner::Pragma(Box::new(cursor)),
             null_flag: false,
-            filter_args: TursoAllocExt::new(),
         }
     }
 
-    fn new_external(cursor: crate::ext::ExtensionCursor) -> Self {
+    pub(crate) fn new_external(cursor: ExtVirtualTableCursor) -> Self {
         Self {
             inner: VirtualTableCursorInner::External(cursor),
             null_flag: false,
-            filter_args: TursoAllocExt::new(),
         }
     }
 
-    fn new_internal(cursor: Arc<RwLock<dyn InternalVirtualTableCursor>>) -> Self {
+    pub(crate) fn new_internal(cursor: Arc<RwLock<dyn InternalVirtualTableCursor>>) -> Self {
         Self {
             inner: VirtualTableCursorInner::Internal(cursor),
             null_flag: false,
-            filter_args: TursoAllocExt::new(),
-        }
-    }
-
-    fn new_function(cursor: FunctionScanCursor) -> Self {
-        Self {
-            inner: VirtualTableCursorInner::Function(Box::new(cursor)),
-            null_flag: false,
-            filter_args: TursoAllocExt::new(),
         }
     }
 
@@ -455,144 +275,49 @@ impl VirtualTableCursor {
         self.null_flag = flag;
     }
 
-    pub(crate) fn get_null_flag(&self) -> bool {
-        self.null_flag
-    }
-
-    pub(crate) fn needs_close_at_done(&self) -> bool {
-        matches!(&self.inner, VirtualTableCursorInner::External(cursor) if cursor.needs_close_at_done())
-    }
-
-    pub(crate) fn next(&mut self) -> IOResultOr<bool> {
+    pub(crate) fn next(&mut self) -> crate::Result<bool> {
         self.null_flag = false;
-        let result = match &mut self.inner {
-            VirtualTableCursorInner::Pragma(cursor) => return cursor.next().map_err(Into::into),
-            VirtualTableCursorInner::External(cursor) => return cursor.next(),
+        match &mut self.inner {
+            VirtualTableCursorInner::Pragma(cursor) => cursor.next(),
+            VirtualTableCursorInner::External(cursor) => cursor.next(),
             VirtualTableCursorInner::Internal(cursor) => cursor.write().next(),
-            VirtualTableCursorInner::Function(cursor) => return cursor.next(),
-        };
-        result.map(IOResult::Done).map_err(Into::into)
+        }
     }
 
-    pub(crate) fn rowid(&self) -> Option<i64> {
-        if self.null_flag {
-            return None;
-        }
-        Some(match &self.inner {
+    pub(crate) fn rowid(&self) -> i64 {
+        match &self.inner {
             VirtualTableCursorInner::Pragma(cursor) => cursor.rowid(),
             VirtualTableCursorInner::External(cursor) => cursor.rowid(),
             VirtualTableCursorInner::Internal(cursor) => cursor.read().rowid(),
-            VirtualTableCursorInner::Function(cursor) => cursor.rowid(),
-        })
-    }
-
-    /// Writes the value of `column` into the register `dest`. An internal
-    /// cursor writes it into the value of the register, with
-    /// [InternalVirtualTableCursor::column_into].
-    pub(crate) fn column_into(&mut self, column: usize, dest: &mut Register) -> IOResultOr<()> {
-        if let (false, VirtualTableCursorInner::Internal(cursor), Register::Value(value)) =
-            (self.null_flag, &self.inner, &mut *dest)
-        {
-            cursor.read().column_into(column, value)?;
-            return Ok(IOResult::Done(()));
-        }
-        match self.column(column)? {
-            IOResult::Done(value) => {
-                dest.set_value(value);
-                Ok(IOResult::Done(()))
-            }
-            IOResult::IO(io) => Ok(IOResult::IO(io)),
         }
     }
 
-    pub fn column(&mut self, column: usize) -> IOResultOr<Value> {
+    pub(crate) fn column(&self, column: usize) -> crate::Result<Value> {
         if self.null_flag {
-            return Ok(IOResult::Done(Value::Null));
+            return Ok(Value::Null);
         }
-        let result = match &mut self.inner {
+        match &self.inner {
             VirtualTableCursorInner::Pragma(cursor) => cursor.column(column),
-            VirtualTableCursorInner::External(cursor) => return cursor.column(column),
+            VirtualTableCursorInner::External(cursor) => cursor.column(column),
             VirtualTableCursorInner::Internal(cursor) => cursor.read().column(column),
-            VirtualTableCursorInner::Function(cursor) => Ok(cursor.column(column)),
-        };
-        result.map(IOResult::Done).map_err(Into::into)
+        }
     }
 
-    /// Starts a scan with the values of `arg_registers` as the arguments.
-    ///
-    /// Internal and function cursors read their arguments only during the call, so the
-    /// values move out of their registers and back after it, even on error or IO. The
-    /// registers must get their values back, because a constant argument,
-    /// such as the path of `json_each(doc, '$.a')`, is loaded once for each
-    /// statement. Pragma and extension cursors keep their arguments, so they
-    /// get copies.
-    pub fn filter(
+    pub(crate) fn filter(
         &mut self,
         idx_num: i32,
         idx_str: Option<String>,
-        arg_registers: &mut [Register],
-    ) -> IOResultOr<bool> {
-        self.filter_with_json_cache(
-            idx_num,
-            idx_str,
-            arg_registers,
-            #[cfg(feature = "json")]
-            &crate::json::JsonCacheCell::new(),
-        )
-    }
-
-    /// Like [Self::filter], and an internal cursor can read its document from
-    /// `json_cache`, the JSON cache of the statement, with
-    /// [InternalVirtualTableCursor::filter_with_json_cache].
-    pub(crate) fn filter_with_json_cache(
-        &mut self,
-        idx_num: i32,
-        idx_str: Option<String>,
-        arg_registers: &mut [Register],
-        #[cfg(feature = "json")] json_cache: &crate::json::JsonCacheCell,
-    ) -> IOResultOr<bool> {
+        arg_count: usize,
+        args: crate::alloc::Vec<Value>,
+    ) -> crate::Result<bool> {
         self.null_flag = false;
         match &mut self.inner {
-            VirtualTableCursorInner::Pragma(cursor) => cursor
-                .filter(copy_values(arg_registers)?)
-                .map_err(Into::into),
+            VirtualTableCursorInner::Pragma(cursor) => cursor.filter(args),
             VirtualTableCursorInner::External(cursor) => {
-                let arg_count = arg_registers.len();
-                cursor.filter(idx_num, idx_str, arg_count, copy_values(arg_registers)?)
+                cursor.filter(idx_num, idx_str, arg_count, args)
             }
-            inner @ (VirtualTableCursorInner::Internal(_)
-            | VirtualTableCursorInner::Function(_)) => {
-                let args = &mut self.filter_args;
-                args.clear();
-                for register in arg_registers.iter_mut() {
-                    let value = match register {
-                        Register::Value(value) => std::mem::replace(value, Value::Null),
-                        register => register.get_value().try_clone()?,
-                    };
-                    args.try_push(value)?;
-                }
-                let result = match inner {
-                    #[cfg(feature = "json")]
-                    VirtualTableCursorInner::Internal(cursor) => cursor
-                        .write()
-                        .filter_with_json_cache(args, idx_str, idx_num, json_cache)
-                        .map(IOResult::Done)
-                        .map_err(Into::into),
-                    #[cfg(not(feature = "json"))]
-                    VirtualTableCursorInner::Internal(cursor) => cursor
-                        .write()
-                        .filter(args, idx_str, idx_num)
-                        .map(IOResult::Done)
-                        .map_err(Into::into),
-                    VirtualTableCursorInner::Function(cursor) => cursor.filter(args),
-                    _ => unreachable!("the arm is of an internal cursor or a function"),
-                };
-                for (register, value) in arg_registers.iter_mut().zip(args.drain(..)) {
-                    if let Register::Value(slot) = register {
-                        *slot = value;
-                    }
-                }
-                result
+            VirtualTableCursorInner::Internal(cursor) => {
+                cursor.write().filter(&args, idx_str, idx_num)
             }
         }
     }
@@ -600,19 +325,10 @@ impl VirtualTableCursor {
     pub(crate) fn vtab_id(&self) -> Option<u64> {
         match &self.inner {
             VirtualTableCursorInner::Pragma(_) => None,
-            VirtualTableCursorInner::External(cursor) => Some(cursor.vtab_id()),
-            VirtualTableCursorInner::Internal(_) | VirtualTableCursorInner::Function(_) => None,
+            VirtualTableCursorInner::External(cursor) => cursor.vtab_id.into(),
+            VirtualTableCursorInner::Internal(_) => None,
         }
     }
-}
-
-/// Copies of the values of `registers`.
-fn copy_values(registers: &[Register]) -> crate::Result<crate::alloc::Vec<Value>> {
-    let mut values = crate::alloc::Vec::try_with_capacity_ext(registers.len())?;
-    for register in registers {
-        values.try_push(register.get_value().try_clone()?)?;
-    }
-    Ok(values)
 }
 
 #[derive(Debug)]
@@ -635,7 +351,7 @@ impl ExtVirtualTable {
     pub(crate) fn readonly(&self) -> bool {
         self.implementation.readonly
     }
-    pub(crate) fn best_index(
+    fn best_index(
         &self,
         constraints: &[ConstraintInfo],
         order_by: &[OrderByInfo],
@@ -651,14 +367,27 @@ impl ExtVirtualTable {
     }
 
     /// takes ownership of the provided Args
-    pub(crate) fn create(
-        implementation: Arc<VTabModuleImpl>,
-        args: Vec<Value>,
+    fn create(
+        module_name: &str,
+        module: Option<&Arc<crate::ext::VTabImpl>>,
+        args: Vec<turso_ext::Value>,
+        kind: VTabKind,
     ) -> crate::Result<(Self, String)> {
-        let args = args.iter().map(Value::to_ffi).collect();
-        let (schema, table_ptr) = implementation.create(args)?;
+        let module = module.ok_or_else(|| {
+            LimboError::ExtensionError(format!("Virtual table module not found: {module_name}"))
+        })?;
+        if kind != module.module_kind {
+            let expected = match kind {
+                VTabKind::VirtualTable => "virtual table",
+                VTabKind::TableValuedFunction => "table-valued function",
+            };
+            return Err(LimboError::ExtensionError(format!(
+                "{module_name} is not a {expected} module"
+            )));
+        }
+        let (schema, table_ptr) = module.implementation.create(args)?;
         let vtab = ExtVirtualTable {
-            implementation,
+            implementation: module.implementation.clone(),
             table_ptr: AtomicPtr::new(table_ptr as *mut c_void),
         };
         Ok((vtab, schema))
@@ -666,11 +395,7 @@ impl ExtVirtualTable {
 
     /// Accepts a pointer connection that owns the VTable, that the module
     /// can optionally use to query the other tables.
-    pub(crate) fn open(
-        &self,
-        conn: Arc<Connection>,
-        id: u64,
-    ) -> crate::Result<ExtVirtualTableCursor> {
+    fn open(&self, conn: Arc<Connection>, id: u64) -> crate::Result<ExtVirtualTableCursor> {
         // we need a Weak<Connection> to upgrade and call from the extension.
         let weak = Arc::downgrade(&conn);
         let weak_box = Box::into_raw(Box::new(weak));
@@ -692,7 +417,7 @@ impl ExtVirtualTable {
         ExtVirtualTableCursor::new(cursor, ext_conn_ptr, self.implementation.clone(), id)
     }
 
-    pub(crate) fn update(&self, args: &[Value]) -> crate::Result<Option<i64>> {
+    fn update(&self, args: &[Value]) -> crate::Result<Option<i64>> {
         let arg_count = args.len();
         let ext_args = args.iter().map(|arg| arg.to_ffi()).collect::<Vec<_>>();
         let newrowid = 0i64;
@@ -716,7 +441,7 @@ impl ExtVirtualTable {
         }
     }
 
-    pub(crate) fn destroy(&self) -> crate::Result<()> {
+    fn destroy(&self) -> crate::Result<()> {
         let rc = unsafe {
             (self.implementation.destroy)(self.table_ptr.load(Ordering::SeqCst) as *const c_void)
         };
@@ -726,7 +451,7 @@ impl ExtVirtualTable {
         }
     }
 
-    pub(crate) fn commit(&self) -> crate::Result<()> {
+    fn commit(&self) -> crate::Result<()> {
         let rc = unsafe { (self.implementation.commit)(self.table_ptr.load(Ordering::SeqCst)) };
         match rc {
             ResultCode::OK => Ok(()),
@@ -734,7 +459,7 @@ impl ExtVirtualTable {
         }
     }
 
-    pub(crate) fn begin(&self) -> crate::Result<()> {
+    fn begin(&self) -> crate::Result<()> {
         let rc = unsafe { (self.implementation.begin)(self.table_ptr.load(Ordering::SeqCst)) };
         match rc {
             ResultCode::OK => Ok(()),
@@ -742,7 +467,7 @@ impl ExtVirtualTable {
         }
     }
 
-    pub(crate) fn rollback(&self) -> crate::Result<()> {
+    fn rollback(&self) -> crate::Result<()> {
         let rc = unsafe { (self.implementation.rollback)(self.table_ptr.load(Ordering::SeqCst)) };
         match rc {
             ResultCode::OK => Ok(()),
@@ -750,7 +475,7 @@ impl ExtVirtualTable {
         }
     }
 
-    pub(crate) fn rename(&self, new_name: &str) -> crate::Result<()> {
+    fn rename(&self, new_name: &str) -> crate::Result<()> {
         let c_new_name = std::ffi::CString::new(new_name).unwrap();
         let rc = unsafe {
             (self.implementation.rename)(self.table_ptr.load(Ordering::SeqCst), c_new_name.as_ptr())
@@ -762,13 +487,13 @@ impl ExtVirtualTable {
     }
 }
 
-pub(crate) struct ExtVirtualTableCursor {
+pub struct ExtVirtualTableCursor {
     cursor: NonNull<c_void>,
     // the core `[Connection]` pointer the vtab module needs to
     // query other internal tables.
     conn_ptr: Option<NonNull<turso_ext::Conn>>,
     implementation: Arc<VTabModuleImpl>,
-    pub(crate) vtab_id: u64,
+    vtab_id: u64,
 }
 
 // SAFETY: Extension provider must guarantee Send + Sync on their side
@@ -792,12 +517,12 @@ impl ExtVirtualTableCursor {
         })
     }
 
-    pub(crate) fn rowid(&self) -> i64 {
+    fn rowid(&self) -> i64 {
         unsafe { (self.implementation.rowid)(self.cursor.as_ptr()) }
     }
 
     #[tracing::instrument(skip(self))]
-    pub(crate) fn filter(
+    fn filter(
         &self,
         idx_num: i32,
         idx_str: Option<String>,
@@ -837,12 +562,12 @@ impl ExtVirtualTableCursor {
         }
     }
 
-    pub(crate) fn column(&self, column: usize) -> crate::Result<Value> {
+    fn column(&self, column: usize) -> crate::Result<Value> {
         let val = unsafe { (self.implementation.column)(self.cursor.as_ptr(), column as u32) };
         Value::from_ffi(val)
     }
 
-    pub(crate) fn next(&self) -> crate::Result<bool> {
+    fn next(&self) -> crate::Result<bool> {
         let rc = unsafe { (self.implementation.next)(self.cursor.as_ptr()) };
         match rc {
             ResultCode::OK => Ok(true),
@@ -869,134 +594,6 @@ impl Drop for ExtVirtualTableCursor {
     }
 }
 
-/// A FROM call of a function that the typer chose. The main loop evaluates the arguments
-/// ([crate::translate::plan::Scan::VirtualTable]) for each row of the tables before it.
-#[derive(Debug)]
-pub(crate) struct FunctionScan {
-    pub(crate) site: crate::dialect::CallSite,
-    pub(crate) code: Arc<dyn crate::dialect::DialectTableFunc>,
-    pub(crate) strict: bool,
-    /// True when the function returns a set, as generate_series does. Else it returns one row.
-    pub(crate) returns_set: bool,
-    /// The type of each column, without the ordinality column.
-    pub(crate) columns: Vec<ast::ValueType>,
-    /// The column names from the call's column definition list, if it has one.
-    pub(crate) definitions: Option<Vec<String>>,
-    /// WITH ORDINALITY: one more column with the row number from 1.
-    pub(crate) ordinality: bool,
-}
-
-struct FunctionScanCursor {
-    scan: Arc<FunctionScan>,
-    conn: Arc<Connection>,
-    /// The rows that are left. A cursor must be Sync. The lock is never contended.
-    rows: Option<std::sync::Mutex<crate::dialect::TableFuncRows>>,
-    /// The rows wait for IO. After the IO, the next filter call continues the same scan.
-    /// A statement reset drops the cursor.
-    waits: bool,
-    row: Vec<Value>,
-    /// The current row number, from 1.
-    ordinal: i64,
-}
-
-impl FunctionScanCursor {
-    fn new(scan: Arc<FunctionScan>, conn: Arc<Connection>) -> Self {
-        Self {
-            scan,
-            conn,
-            rows: None,
-            waits: false,
-            row: Vec::new(),
-            ordinal: 0,
-        }
-    }
-
-    /// Starts a scan with `args` and goes to its first row. Returns whether there is one.
-    /// After an IO wait, the next call continues the same scan.
-    fn filter(&mut self, args: &[Value]) -> IOResultOr<bool> {
-        if self.waits {
-            return self.next();
-        }
-        self.ordinal = 0;
-        self.rows = None;
-        let scan = &self.scan;
-        if scan.strict && args.iter().any(|arg| matches!(arg, Value::Null)) {
-            // A strict function is not called with a NULL argument. A set is then empty, and a
-            // single row is NULL: `FROM generate_series(1, NULL)` returns no rows.
-            if !scan.returns_set {
-                let nulls = vec![Value::Null; scan.columns.len()];
-                self.rows = Some(std::sync::Mutex::new(Box::new(std::iter::once(Ok(
-                    IOResult::Done(nulls),
-                )))));
-            }
-        } else {
-            let context = crate::dialect::CallContext {
-                site: &scan.site,
-                connection: &self.conn,
-            };
-            self.rows = Some(std::sync::Mutex::new(scan.code.rows(
-                &context,
-                &scan.columns,
-                scan.definitions.as_deref(),
-                args,
-            )?));
-        }
-        self.next()
-    }
-
-    /// Goes to the next row. Returns whether there is one.
-    fn next(&mut self) -> IOResultOr<bool> {
-        self.waits = false;
-        let Some(rows) = self.rows.as_mut() else {
-            return Ok(IOResult::Done(false));
-        };
-        let rows = rows
-            .get_mut()
-            .expect("the rows of a function in FROM are never shared");
-        match rows.next() {
-            Some(Ok(IOResult::Done(row))) => {
-                crate::turso_assert_eq!(
-                    row.len(),
-                    self.scan.columns.len(),
-                    "a function in FROM gives a value for each of its columns"
-                );
-                self.row = row;
-                self.ordinal += 1;
-                Ok(IOResult::Done(true))
-            }
-            Some(Ok(IOResult::IO(io))) => {
-                self.waits = true;
-                Ok(IOResult::IO(io))
-            }
-            Some(Err(error)) => {
-                self.rows = None;
-                Err(error.into())
-            }
-            None => {
-                self.rows = None;
-                Ok(IOResult::Done(false))
-            }
-        }
-    }
-
-    fn rowid(&self) -> i64 {
-        self.ordinal
-    }
-
-    fn column(&self, column: usize) -> Value {
-        match self.row.get(column) {
-            Some(value) => value.clone(),
-            None => {
-                assert!(
-                    self.scan.ordinality && column == self.row.len(),
-                    "a function in FROM has no column {column}"
-                );
-                Value::from_i64(self.ordinal)
-            }
-        }
-    }
-}
-
 pub trait InternalVirtualTable: std::fmt::Debug + Send + Sync {
     fn name(&self) -> String;
     fn open(
@@ -1009,30 +606,7 @@ pub trait InternalVirtualTable: std::fmt::Debug + Send + Sync {
         constraints: &[turso_ext::ConstraintInfo],
         order_by: &[turso_ext::OrderByInfo],
     ) -> Result<turso_ext::IndexInfo, ResultCode>;
-    /// The columns of the table, as a `CREATE TABLE` statement would define
-    /// them. [`column_definition`] makes one.
-    fn columns(&self) -> Vec<ast::ColumnDefinition>;
-    /// Whether only a superuser may read the table. True for tables that
-    /// show the database file, because they show the rows row-level
-    /// security hides. There is no default, so a new table must say.
-    fn superuser_only(&self) -> bool;
-}
-
-/// The definition of a column named `name` with the declared type
-/// `declared_type`, as `CREATE TABLE` would parse `name declared_type`. An
-/// empty `declared_type` declares no type. As in SQLite, the word `HIDDEN`
-/// in the type hides the column from `SELECT *`.
-pub fn column_definition(name: &str, declared_type: &str) -> ast::ColumnDefinition {
-    ast::ColumnDefinition {
-        col_name: ast::Name::exact(name.to_string()),
-        col_type: (!declared_type.is_empty()).then(|| ast::Type {
-            namespace: None,
-            name: declared_type.to_string(),
-            size: None,
-            array_dimensions: 0,
-        }),
-        constraints: Vec::new(),
-    }
+    fn sql(&self) -> String;
 }
 
 pub trait InternalVirtualTableCursor: Send + Sync {
@@ -1040,203 +614,168 @@ pub trait InternalVirtualTableCursor: Send + Sync {
     fn next(&mut self) -> Result<bool, LimboError>;
     fn rowid(&self) -> i64;
     fn column(&self, column: usize) -> Result<Value, LimboError>;
-    /// Writes the value of `column` into `value`, the value that the register
-    /// of the column holds. A cursor can write a text value into the buffer of
-    /// `value`, so that each row does not allocate a new string. The default
-    /// replaces `value` with the value of [Self::column].
-    fn column_into(&self, column: usize, value: &mut Value) -> Result<(), LimboError> {
-        *value = self.column(column)?;
-        Ok(())
-    }
-    /// Starts a new scan with `args`, and returns `Ok(true)` when the scan has
-    /// a first row. VOpen keeps an open cursor when it runs again, as in a
-    /// correlated subquery, so a filter must reset all state of the cursor
-    /// from an earlier scan, as SQLite's xFilter does.
     fn filter(
         &mut self,
         args: &[Value],
         idx_str: Option<String>,
         idx_num: i32,
     ) -> Result<bool, LimboError>;
-    /// Like [Self::filter], for a cursor that can read its document from
-    /// `json_cache`, the JSON cache of the statement. The default ignores the
-    /// cache.
-    #[cfg(feature = "json")]
-    fn filter_with_json_cache(
-        &mut self,
-        args: &[Value],
-        idx_str: Option<String>,
-        idx_num: i32,
-        _json_cache: &crate::json::JsonCacheCell,
-    ) -> Result<bool, LimboError> {
-        self.filter(args, idx_str, idx_num)
-    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fs"))]
 mod tests {
     use super::*;
+    use crate::SqliteDialect;
+    use crate::{Database, DatabaseOpts, MemoryIO, OpenFlags};
 
-    /// A cursor that records the arguments of each filter.
-    struct RecordingCursor {
-        seen_args: Vec<Vec<Value>>,
+    /// Minimal `InternalVirtualTable` that exposes a fixed two-row table. Used
+    /// to verify that callers can register an arbitrary catalog table at
+    /// database open time and query it like any other table.
+    #[derive(Debug)]
+    struct StaticTable {
+        name: &'static str,
     }
 
-    impl InternalVirtualTableCursor for RecordingCursor {
+    impl InternalVirtualTable for StaticTable {
+        fn name(&self) -> String {
+            self.name.to_string()
+        }
+        fn sql(&self) -> String {
+            format!("CREATE TABLE {}(key TEXT, value INTEGER)", self.name)
+        }
+        fn open(
+            &self,
+            _conn: Arc<Connection>,
+        ) -> crate::Result<Arc<RwLock<dyn InternalVirtualTableCursor>>> {
+            Ok(Arc::new(RwLock::new(StaticCursor {
+                rows: vec![("alpha".to_string(), 1), ("beta".to_string(), 2)],
+                position: -1,
+            })))
+        }
+        fn best_index(
+            &self,
+            constraints: &[turso_ext::ConstraintInfo],
+            _order_by: &[turso_ext::OrderByInfo],
+        ) -> std::result::Result<turso_ext::IndexInfo, ResultCode> {
+            Ok(turso_ext::IndexInfo {
+                idx_num: 0,
+                idx_str: None,
+                order_by_consumed: false,
+                estimated_cost: 1.0,
+                estimated_rows: 2,
+                constraint_usages: constraints
+                    .iter()
+                    .map(|_| turso_ext::ConstraintUsage {
+                        argv_index: None,
+                        omit: false,
+                    })
+                    .collect(),
+            })
+        }
+    }
+
+    struct StaticCursor {
+        rows: Vec<(String, i64)>,
+        position: i64,
+    }
+
+    impl InternalVirtualTableCursor for StaticCursor {
         fn next(&mut self) -> Result<bool, LimboError> {
-            Ok(false)
+            self.position += 1;
+            Ok((self.position as usize) < self.rows.len())
         }
-
         fn rowid(&self) -> i64 {
-            0
+            self.position
         }
-
-        fn column(&self, _column: usize) -> Result<Value, LimboError> {
-            Ok(Value::Null)
+        fn column(&self, column: usize) -> Result<Value, LimboError> {
+            let (key, value) = &self.rows[self.position as usize];
+            match column {
+                0 => Ok(Value::build_text(key.clone())),
+                1 => Ok(Value::from_i64(*value)),
+                _ => Err(LimboError::InternalError(format!(
+                    "column index {column} out of range"
+                ))),
+            }
         }
-
         fn filter(
             &mut self,
-            args: &[Value],
+            _args: &[Value],
             _idx_str: Option<String>,
             _idx_num: i32,
         ) -> Result<bool, LimboError> {
-            self.seen_args.push(args.to_vec());
-            Ok(false)
+            self.position = -1;
+            self.next()
         }
     }
 
     #[test]
-    fn filter_lends_argument_values_and_gives_them_back() {
-        let recording = Arc::new(RwLock::new(RecordingCursor {
-            seen_args: Vec::new(),
-        }));
-        let mut cursor = VirtualTableCursor::new_internal(recording.clone());
-        for round in 0..2 {
-            let mut registers = [
-                Register::Value(Value::build_text(format!("{{\"round\":{round}}}"))),
-                Register::Value(Value::build_text("$.round")),
-            ];
-            assert!(matches!(
-                cursor.filter(0, None, &mut registers).unwrap(),
-                IOResult::Done(false)
-            ));
-            assert_eq!(
-                registers[0].get_value(),
-                &Value::build_text(format!("{{\"round\":{round}}}"))
-            );
-            assert_eq!(registers[1].get_value(), &Value::build_text("$.round"));
-        }
-        let seen_args = &recording.read().seen_args;
-        assert_eq!(seen_args.len(), 2);
-        for (round, args) in seen_args.iter().enumerate() {
-            assert_eq!(
-                args,
-                &vec![
-                    Value::build_text(format!("{{\"round\":{round}}}")),
-                    Value::build_text("$.round"),
-                ]
-            );
-        }
-    }
-
-    /// A function in FROM that waits for IO before each row. A row is the argument and
-    /// the row number.
-    #[derive(Debug)]
-    struct WaitingCode {
-        calls: std::sync::atomic::AtomicUsize,
-    }
-
-    impl crate::dialect::DialectTableFunc for WaitingCode {
-        fn rows(
-            &self,
-            _context: &crate::dialect::CallContext<'_>,
-            _columns: &[ast::ValueType],
-            _definitions: Option<&[String]>,
-            args: &[Value],
-        ) -> crate::Result<crate::dialect::TableFuncRows> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let argument = args[0].clone();
-            Ok(Box::new((0..4).map(move |item| {
-                Ok(if item % 2 == 0 {
-                    IOResult::IO(crate::types::IOCompletions(
-                        crate::io::Completion::new_yield(),
-                    ))
-                } else {
-                    IOResult::Done(vec![argument.clone(), Value::from_i64(item / 2)])
-                })
-            })))
-        }
-    }
-
-    #[test]
-    fn function_scan_goes_on_with_its_rows_after_a_wait_for_io() {
-        let io: Arc<dyn crate::IO> = Arc::new(crate::MemoryIO::new());
-        let db = crate::Database::open_file(
+    fn registered_internal_vtab_is_visible_to_connections() {
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file_with_flags(
             io,
-            ":memory:",
-            Arc::new(crate::dialect::cannot_parse::DialectThatCannotParse),
+            crate::util::MEMORY_PATH,
+            OpenFlags::Create,
+            DatabaseOpts::new(),
+            None,
+            Arc::new(SqliteDialect),
         )
         .unwrap();
-        let conn = db
-            .connect(crate::ConnectOpts::new(
-                crate::security::roles::SessionRole::Superuser,
-            ))
-            .unwrap();
-        let column = ast::ValueType {
-            ty: ast::DialectType::plain(ast::TypeId(1)),
-            collation: ast::CollationId::NONE,
-        };
-        let code = Arc::new(WaitingCode {
-            calls: std::sync::atomic::AtomicUsize::new(0),
-        });
-        let scan = FunctionScan {
-            site: crate::dialect::CallSite {
-                function: Some(ast::FunctionId(1)),
-                arguments: vec![column],
-                result: column,
-                input_collation: ast::CollationId::NONE,
-            },
-            code: code.clone(),
-            strict: true,
-            returns_set: true,
-            columns: vec![column, column],
-            definitions: None,
-            ordinality: false,
-        };
-        let mut cursor =
-            VirtualTableCursor::new_function(FunctionScanCursor::new(Arc::new(scan), conn));
-        let calls = || code.calls.load(std::sync::atomic::Ordering::SeqCst);
-        let row = |cursor: &mut VirtualTableCursor| {
-            [0, 1].map(|column| match cursor.column(column).unwrap() {
-                IOResult::Done(value) => value,
-                IOResult::IO(_) => panic!("a column of a function in FROM does not wait"),
+        let name = db
+            .register_internal_vtab(StaticTable {
+                name: "external_metadata",
             })
-        };
-        for round in 1..=2 {
-            let argument = Value::from_i64(10 * round);
-            let mut registers = [Register::Value(argument.clone())];
-            // The rows wait before the first row. The registers get their values back, so
-            // the instruction can run again.
-            assert!(matches!(
-                cursor.filter(0, None, &mut registers).unwrap(),
-                IOResult::IO(_)
-            ));
-            assert_eq!(registers[0].get_value(), &argument);
-            // Running the filter again continues the same call.
-            assert!(matches!(
-                cursor.filter(0, None, &mut registers).unwrap(),
-                IOResult::Done(true)
-            ));
-            assert_eq!(calls(), round as usize);
-            assert_eq!(row(&mut cursor), [argument.clone(), Value::from_i64(0)]);
-            assert_eq!(cursor.rowid(), Some(1));
-            assert!(matches!(cursor.next().unwrap(), IOResult::IO(_)));
-            assert!(matches!(cursor.next().unwrap(), IOResult::Done(true)));
-            assert_eq!(row(&mut cursor), [argument, Value::from_i64(1)]);
-            assert_eq!(cursor.rowid(), Some(2));
-            assert!(matches!(cursor.next().unwrap(), IOResult::Done(false)));
-            assert_eq!(calls(), round as usize);
-        }
+            .unwrap();
+        assert_eq!(name, "external_metadata");
+
+        let conn = db.connect().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT key, value FROM external_metadata")
+            .unwrap();
+        let rows = stmt.run_collect_rows().unwrap();
+        let mapped: Vec<(String, i64)> = rows
+            .into_iter()
+            .map(|cols| {
+                let key = match &cols[0] {
+                    Value::Text(t) => t.as_str().to_string(),
+                    other => panic!("unexpected key type {other:?}"),
+                };
+                let value = match &cols[1] {
+                    Value::Numeric(crate::Numeric::Integer(i)) => *i,
+                    other => panic!("unexpected value type {other:?}"),
+                };
+                (key, value)
+            })
+            .collect();
+        assert_eq!(
+            mapped,
+            vec![("alpha".to_string(), 1), ("beta".to_string(), 2)]
+        );
+    }
+
+    #[test]
+    fn registered_internal_vtab_lookup_folds_ascii_only() {
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let db = Database::open_file_with_flags(
+            io,
+            crate::util::MEMORY_PATH,
+            OpenFlags::Create,
+            DatabaseOpts::new(),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let name = db
+            .register_internal_vtab(StaticTable {
+                name: "External_ΔΥΣ",
+            })
+            .unwrap();
+        assert_eq!(name, "External_ΔΥΣ");
+
+        let conn = db.connect().unwrap();
+        let mut stmt = conn.prepare("SELECT key, value FROM external_ΔΥΣ").unwrap();
+        let rows = stmt.run_collect_rows().unwrap();
+        assert_eq!(rows.len(), 2);
+
+        assert!(conn.prepare("SELECT key, value FROM external_δυσ").is_err());
     }
 }

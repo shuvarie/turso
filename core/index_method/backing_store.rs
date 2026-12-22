@@ -1,4 +1,3 @@
-use crate::namespace::NamespaceId;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
@@ -17,13 +16,13 @@ use crate::{
 impl IndexMethodContext {
     /// Find the backing store that is `index`. Returns `None` if the index
     /// is not in the schema yet.
-    pub(super) fn backing_store(&self, index: &BackingIndex) -> Result<Option<BackingStore>> {
+    pub fn backing_store(&self, index: &BackingIndex) -> Result<Option<BackingStore>> {
         BackingStore::lookup(&self.connection()?, self.database().id, index)
     }
 
     /// Create the tables of `schema`, then its indexes, in order. An object
     /// that already exists is skipped.
-    pub(super) fn create_backing_schema(&self, schema: &BackingSchema) -> Result<BackingStoreOp> {
+    pub fn create_backing_schema(&self, schema: &BackingSchema) -> Result<BackingStoreOp> {
         let connection = self.connection()?;
         let database_id = self.database().id;
         let db_prefix = database_prefix(&connection, database_id);
@@ -43,7 +42,7 @@ impl IndexMethodContext {
 
     /// Drop the indexes of `schema`, then its tables, in order. Dropping a
     /// table also drops the indexes on it.
-    pub(super) fn drop_backing_schema(&self, schema: &BackingSchema) -> Result<BackingStoreOp> {
+    pub fn drop_backing_schema(&self, schema: &BackingSchema) -> Result<BackingStoreOp> {
         let connection = self.connection()?;
         let database_id = self.database().id;
         let db_prefix = database_prefix(&connection, database_id);
@@ -64,7 +63,7 @@ impl IndexMethodContext {
 
 fn database_prefix(connection: &Connection, database_id: usize) -> String {
     connection
-        .namespace_name(database_id)
+        .get_database_name_by_index(database_id)
         .filter(|name| name != "main")
         .map(|name| format!("{}.", quote_identifier(&name)))
         .unwrap_or_default()
@@ -75,7 +74,7 @@ fn database_prefix(connection: &Connection, database_id: usize) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct BackingSchema {
     pub tables: Vec<BackingTable>,
-    pub(crate) indexes: Vec<BackingIndex>,
+    pub indexes: Vec<BackingIndex>,
 }
 
 impl BackingSchema {
@@ -101,14 +100,14 @@ impl BackingTable {
     }
 
     /// The name of the table in the schema.
-    pub(super) fn table_name(&self) -> String {
+    pub fn table_name(&self) -> String {
         format!("{TURSO_INTERNAL_PREFIX}{}", self.name)
     }
 
     fn exists(&self, connection: &Connection, database_id: usize) -> bool {
         let table = self.table_name();
         connection.with_schema(database_id, |schema| {
-            schema.get_btree_table(NamespaceId::ROOT, &table).is_some()
+            schema.get_btree_table(&table).is_some()
         })
     }
 
@@ -148,17 +147,12 @@ pub struct BackingIndex {
     pub table: String,
     pub name: String,
     pub columns: Vec<String>,
-    keys: Vec<KeyInfo>,
+    pub keys: Vec<KeyInfo>,
 }
 
 impl BackingIndex {
     /// An index on a table that core created for the method.
-    // Only the FTS index method calls this function.
-    #[cfg_attr(
-        not(all(feature = "fts", not(target_family = "wasm"))),
-        expect(dead_code)
-    )]
-    pub(super) fn on_backing_table(
+    pub fn on_backing_table(
         table: &BackingTable,
         name: impl Into<String>,
         columns: Vec<String>,
@@ -173,7 +167,7 @@ impl BackingIndex {
     }
 
     /// An index on any existing table.
-    pub(super) fn on_table(
+    pub fn on_table(
         table: impl Into<String>,
         name: impl Into<String>,
         columns: Vec<String>,
@@ -189,9 +183,7 @@ impl BackingIndex {
 
     fn exists(&self, connection: &Connection, database_id: usize) -> bool {
         connection.with_schema(database_id, |schema| {
-            schema
-                .get_index(NamespaceId::ROOT, &self.table, &self.name)
-                .is_some()
+            schema.get_index(&self.table, &self.name).is_some()
         })
     }
 
@@ -222,7 +214,7 @@ impl BackingIndex {
 #[derive(Debug, Clone)]
 pub struct BackingColumn {
     pub name: String,
-    column_type: Type,
+    pub column_type: Type,
 }
 
 impl BackingColumn {
@@ -269,7 +261,7 @@ impl std::fmt::Debug for BackingStore {
 }
 
 impl BackingStore {
-    pub(super) fn lookup(
+    pub(crate) fn lookup(
         connection: &Arc<Connection>,
         database_id: usize,
         index: &BackingIndex,
@@ -278,9 +270,7 @@ impl BackingStore {
         let index_name = index.name.clone();
         let keys = &index.keys;
         let Some(index) = connection.with_schema(database_id, |schema| {
-            schema
-                .get_index(NamespaceId::ROOT, &table_name, &index_name)
-                .cloned()
+            schema.get_index(&table_name, &index_name).cloned()
         }) else {
             return Ok(None);
         };
@@ -325,19 +315,17 @@ impl BackingStore {
 
     /// Open a cursor over the rows of the store. Under MVCC, the cursor
     /// reads the snapshot of the transaction and writes versioned rows.
-    pub(super) fn open_cursor(&self) -> Result<Box<dyn CursorTrait>> {
+    pub fn open_cursor(&self) -> Result<Box<dyn CursorTrait>> {
         let connection = self.connection()?;
         let pager = connection.get_pager_from_database_index(&self.database_id)?;
-        // The pool of the pager can have the allocation of a closed cursor, so
-        // that each statement that reads the store does not allocate one.
-        let cursor = BTreeCursor::new_boxed_with_index_info(
+        let mut cursor = BTreeCursor::new(
             pager,
             btree_root_page(&connection, self.database_id, self.root_page),
             self.index_info.num_cols,
-            Some(Arc::clone(&self.index_info)),
         );
+        cursor.index_info = Some(Arc::clone(&self.index_info));
         let Some(binding) = &self.mvcc else {
-            return Ok(cursor);
+            return Ok(Box::new(cursor));
         };
         Ok(Box::new(MvCursor::new(
             Arc::clone(&binding.mv_store),
@@ -345,16 +333,11 @@ impl BackingStore {
             binding.tx_id,
             self.root_page,
             MvccCursorType::Index(Arc::clone(&self.index_info)),
-            cursor,
+            Box::new(cursor),
         )?))
     }
 
-    // Only the FTS index method calls this function.
-    #[cfg_attr(
-        not(all(feature = "fts", not(target_family = "wasm"))),
-        expect(dead_code)
-    )]
-    pub(super) fn root_page(&self) -> i64 {
+    pub fn root_page(&self) -> i64 {
         self.root_page
     }
 
@@ -373,16 +356,13 @@ impl BackingStore {
 /// it returns `Done`. It gives its I/O to the caller instead of running the
 /// I/O inside the opcode.
 pub struct BackingStoreOp {
-    /// The DDL is boxed, because it holds a statement inline and most ops
-    /// have no DDL. Each write to an FTS index makes an op, and the op of a
-    /// store that exists has nothing to run.
-    ddl: Option<Box<NestedDdl>>,
+    ddl: Option<NestedDdl>,
 }
 
 impl BackingStoreOp {
     fn new(connection: &Arc<Connection>, statements: Vec<String>) -> Self {
         Self {
-            ddl: (!statements.is_empty()).then(|| Box::new(NestedDdl::new(connection, statements))),
+            ddl: (!statements.is_empty()).then(|| NestedDdl::new(connection, statements)),
         }
     }
 
@@ -460,7 +440,7 @@ impl NestedDdl {
     /// statement covers it. A subtransaction here fails with DatabaseBusy.
     fn prepare(connection: &Arc<Connection>, sql: String) -> Result<crate::Statement> {
         connection.start_nested();
-        let statement = connection.prepare_sqlite(sql);
+        let statement = connection.prepare(sql);
         connection.end_nested();
         let statement = statement?;
         statement

@@ -1,9 +1,5 @@
 use super::*;
 use crate::alloc::TursoIteratorExt;
-use crate::schema::BTreeCharacteristics;
-use crate::translate::plan::{result_column_name_from_subquery, NonFromClauseSubquery};
-use crate::vdbe::builder::CursorType;
-use compact_str::CompactString;
 
 /// Emit literal values - shared between regular and RETURNING expression evaluation
 pub fn emit_literal(
@@ -70,29 +66,36 @@ pub fn emit_literal(
             Ok(target_register)
         }
         ast::Literal::CurrentDate => {
-            emit_current_time_function(program, ScalarFunc::Date, target_register)
+            program.emit_insn(Insn::String8 {
+                value: datetime::exec_date::<&[_; 0], std::slice::Iter<'_, Value>, &Value>(&[])
+                    .to_string(),
+                dest: target_register,
+            });
+            Ok(target_register)
         }
         ast::Literal::CurrentTime => {
-            emit_current_time_function(program, ScalarFunc::Time, target_register)
+            program.emit_insn(Insn::String8 {
+                value: datetime::exec_time::<&[_; 0], std::slice::Iter<'_, Value>, &Value>(&[])
+                    .to_string(),
+                dest: target_register,
+            });
+            Ok(target_register)
         }
         ast::Literal::CurrentTimestamp => {
-            emit_current_time_function(program, ScalarFunc::DateTime, target_register)
+            program.emit_insn(
+                Insn::String8 {
+                    value: datetime::exec_datetime_full::<
+                        &[_; 0],
+                        std::slice::Iter<'_, Value>,
+                        &Value,
+                    >(&[])
+                    .to_string(),
+                    dest: target_register,
+                },
+            );
+            Ok(target_register)
         }
     }
-}
-
-fn emit_current_time_function(
-    program: &mut ProgramBuilder,
-    func: ScalarFunc,
-    target_register: usize,
-) -> Result<usize> {
-    emit_function_call(
-        program,
-        FuncCtx::new(Func::Scalar(func), 0),
-        &[],
-        target_register,
-    )?;
-    Ok(target_register)
 }
 
 /// Emit a function call instruction with pre-allocated argument registers
@@ -111,8 +114,8 @@ pub fn emit_function_call(
 
     program.emit_insn(Insn::Function {
         constant_mask: 0,
-        start_reg: crate::vdbe::insn::to_u32(start_reg),
-        dest: crate::vdbe::insn::to_u32(target_register),
+        start_reg,
+        dest: target_register,
         func: func_ctx,
     });
 
@@ -120,27 +123,25 @@ pub fn emit_function_call(
 }
 
 /// Process a RETURNING clause, converting ResultColumn expressions into ResultSetColumn structures
-/// with proper column binding and alias handling. `subqueries` holds the
-/// planned subqueries of the clause.
+/// with proper column binding and alias handling.
 pub fn process_returning_clause(
     returning: &mut [ast::ResultColumn],
     table_references: &mut TableReferences,
-    subqueries: &[NonFromClauseSubquery],
-    resolver: &Resolver,
+    resolver: &Resolver<'_>,
 ) -> Result<Vec<ResultSetColumn>> {
     let mut result_columns = Vec::with_capacity(returning.len());
-    // bind_returning bound the names, so they are not bound
-    // here again.
-    crate::translate::select::debug_assert_exprs_bound(returning.iter().filter_map(
-        |rc| match rc {
-            ast::ResultColumn::Expr(expr, _) => Some(expr.as_ref()),
-            ast::ResultColumn::Star | ast::ResultColumn::TableStar(_) => None,
-        },
-    ));
 
     for rc in returning.iter_mut() {
         match rc {
             ast::ResultColumn::Expr(expr, alias) => {
+                bind_and_rewrite_expr(
+                    expr,
+                    Some(table_references),
+                    None,
+                    resolver,
+                    BindingBehavior::TryResultColumnsFirst,
+                )?;
+
                 let vec_size = expr_vector_size(expr)?;
                 if vec_size != 1 {
                     crate::bail_parse_error!(
@@ -155,35 +156,20 @@ pub fn process_returning_clause(
                 // RETURNING "t"."id" is named `id` just like SELECT is.
                 let (alias, implicit_column_name) = match alias.as_ref() {
                     Some(ast::As::As(name)) | Some(ast::As::Elided(name)) => {
-                        (Some(CompactString::from(name.as_str())), None)
+                        (Some(name.as_str().to_string()), None)
                     }
                     Some(ast::As::ImplicitColumnName(name)) => {
-                        (None, Some(CompactString::from(name.as_str())))
+                        (None, Some(name.as_str().to_string()))
                     }
-                    Some(ast::As::ReplacedColumnName(_)) => (None, None),
-                    // A dialect can name a column without a name after a
-                    // scalar subquery in it.
-                    None => (
-                        result_column_name_from_subquery(expr, subqueries, resolver)
-                            .map(CompactString::from),
-                        None,
-                    ),
+                    None => (None, None),
                 };
 
-                let column = ResultSetColumn {
+                result_columns.push(ResultSetColumn {
                     expr: expr.as_ref().clone(),
                     alias,
                     implicit_column_name,
-                    written_name: None,
                     contains_aggregates: false,
-                    values_type: None,
-                    value_type: resolver.typing.value_type(expr, Some(&*table_references)),
-                    name_source: NameSource::of(expr, Some(&*table_references)),
-                };
-                resolver
-                    .typing
-                    .assert_result_column_has_name(&column, table_references);
-                result_columns.push(column);
+                });
             }
             ast::ResultColumn::Star => {
                 let table = table_references
@@ -192,9 +178,9 @@ pub fn process_returning_clause(
                     .expect("RETURNING clause must reference at least one table");
                 let internal_id = table.internal_id;
 
-                // Handle RETURNING * by expanding to the columns SELECT * shows.
+                // Handle RETURNING * by expanding to all table columns
                 // Use the shared internal_id for all columns
-                for (column_index, column) in table.columns_for_star() {
+                for (column_index, column) in table.columns().iter().enumerate() {
                     let column_expr = Expr::Column {
                         database: None,
                         table: internal_id,
@@ -203,21 +189,15 @@ pub fn process_returning_clause(
                     };
 
                     result_columns.push(ResultSetColumn {
-                        value_type: resolver
-                            .typing
-                            .value_type(&column_expr, Some(&*table_references)),
                         expr: column_expr,
-                        alias: Some(column.name.as_str().into()),
+                        alias: column.name.clone(),
                         implicit_column_name: None,
-                        written_name: None,
                         contains_aggregates: false,
-                        values_type: None,
-                        name_source: NameSource::Expression,
                     });
                 }
             }
             ast::ResultColumn::TableStar(_) => {
-                unreachable!("bind_returning refuses TABLE.* in RETURNING")
+                crate::bail_parse_error!("RETURNING may not use \"TABLE.*\" wildcards");
             }
         }
     }
@@ -231,54 +211,9 @@ pub fn process_returning_clause(
 /// and a scan-back loop after the DML loop yields them to the caller.
 pub struct ReturningBufferCtx {
     /// Cursor ID of the ephemeral table to buffer results into
-    cursor_id: usize,
+    pub cursor_id: usize,
     /// Number of RETURNING columns (used for scan-back)
-    num_columns: usize,
-}
-
-impl ReturningBufferCtx {
-    /// Opens the ephemeral table that buffers the RETURNING rows of a statement that
-    /// changes `table_name`. The table's columns are the RETURNING columns, in order,
-    /// because that is the record each buffered row holds.
-    pub(crate) fn open(
-        program: &mut ProgramBuilder,
-        table_name: &str,
-        result_columns: &[ResultSetColumn],
-        table_references: &TableReferences,
-    ) -> Result<Self> {
-        let columns = result_columns
-            .iter()
-            .enumerate()
-            .map(|(index, column)| {
-                let name = column.name(table_references).map_or_else(
-                    || crate::translate::plan::default_column_name(index),
-                    String::from,
-                );
-                Column::new_default_text(name, String::new(), None)
-            })
-            .try_collect()?;
-        let buffer_table = Arc::new(BTreeTable::new(
-            program.ident_rules(),
-            0,
-            table_name.to_string(),
-            crate::alloc::vec![],
-            columns,
-            BTreeCharacteristics::HAS_ROWID,
-            crate::alloc::vec![],
-            crate::alloc::vec![],
-            crate::alloc::vec![],
-            None,
-        ));
-        let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(buffer_table));
-        program.emit_insn(Insn::OpenEphemeral {
-            cursor_id,
-            is_table: true,
-        });
-        Ok(Self {
-            cursor_id,
-            num_columns: result_columns.len(),
-        })
-    }
+    pub num_columns: usize,
 }
 
 /// Emit the scan-back loop that reads all buffered RETURNING rows from the
@@ -323,7 +258,7 @@ pub(crate) fn emit_returning_scan_back(program: &mut ProgramBuilder, buf: &Retur
 /// When `returning_buffer` is `Some`, the results are buffered into an ephemeral table
 /// instead of being yielded immediately. A subsequent call to `emit_returning_scan_back`
 /// will drain the buffer and yield the rows to the caller.
-#[expect(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_returning_results<'a>(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
@@ -339,6 +274,7 @@ pub(crate) fn emit_returning_results<'a>(
     }
 
     let cache_state = seed_returning_row_image_in_cache(
+        program,
         table_references,
         reg_columns_start,
         rowid_reg,
@@ -360,6 +296,15 @@ pub(crate) fn emit_returning_results<'a>(
                 NoConstantOptReason::RegisterReuse,
             )?;
         }
+
+        // Decode array columns in RETURNING results (record blob -> JSON text).
+        crate::translate::result_row::emit_array_decode_for_results(
+            program,
+            result_columns,
+            table_references,
+            result_start_reg,
+            resolver,
+        )?;
 
         if let Some(buf) = returning_buffer {
             // Buffer into ephemeral table instead of yielding directly.
@@ -383,7 +328,7 @@ pub(crate) fn emit_returning_results<'a>(
                 key_reg: eph_rowid_reg,
                 record_reg,
                 flag: InsertFlags::new().is_ephemeral_table_insert(),
-                table_name: CompactString::default(),
+                table_name: String::new(),
             });
         } else {
             program.emit_insn(Insn::ResultRow {
@@ -405,6 +350,7 @@ pub(crate) struct ReturningRowImageCacheState {
 }
 
 pub(crate) fn seed_returning_row_image_in_cache<'a>(
+    program: &mut ProgramBuilder,
     table_references: &TableReferences,
     reg_columns_start: usize,
     rowid_reg: usize,
@@ -426,16 +372,39 @@ pub(crate) fn seed_returning_row_image_in_cache<'a>(
             table: table.internal_id,
         }),
         rowid_reg,
+        false,
+        None,
     );
     for (i, column) in table.columns().iter().enumerate() {
-        let raw_reg = layout.column_register(reg_columns_start, rowid_reg, i, column);
+        let raw_reg = if column.is_rowid_alias() {
+            rowid_reg
+        } else {
+            reg_columns_start + layout.to_reg_offset(i)
+        };
+        // The write registers hold stored (encoded) values. Produce the
+        // user-facing value in a fresh register so RETURNING shows decoded
+        // results — this is a no-op for regular columns.
+        let decoded_reg = program.alloc_register();
+        emit_user_facing_column_value(
+            program,
+            raw_reg,
+            decoded_reg,
+            column,
+            table.table.is_strict(),
+            resolver,
+        )?;
         let expr = Expr::Column {
             database: None,
             table: table.internal_id,
             column: i,
             is_rowid_alias: column.is_rowid_alias(),
         };
-        resolver.cache_expr_reg(std::borrow::Cow::Owned(expr), raw_reg);
+        resolver.cache_scalar_expr_reg(
+            std::borrow::Cow::Owned(expr),
+            decoded_reg,
+            false,
+            table_references,
+        )?;
     }
 
     Ok(ReturningRowImageCacheState {

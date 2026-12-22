@@ -13,7 +13,6 @@
 #![recursion_limit = "256"]
 
 pub mod alloc;
-pub use turso_ast as ast;
 pub mod busy;
 pub mod cdc;
 #[cfg(feature = "cli_only")]
@@ -32,16 +31,12 @@ pub mod json;
 ))]
 mod multiprocess_tests;
 pub mod mvcc;
-pub mod namespace;
-pub mod native_ext;
 #[cfg(any(feature = "fuzz", feature = "bench"))]
 pub mod numeric;
 pub mod schema;
-pub mod security;
 pub mod skiplist;
 pub mod state_machine;
 pub mod storage;
-pub mod type_ordering;
 pub mod types;
 #[cfg(any(feature = "fuzz", feature = "bench"))]
 pub mod vdbe;
@@ -49,19 +44,17 @@ pub mod vector;
 
 #[cfg(feature = "cli_only")]
 pub(crate) mod btree_dump;
-pub mod sync;
+pub(crate) mod sync;
 pub(crate) mod thread;
 
 mod assert;
-pub mod attach;
-pub mod connection;
-mod connection_hooks;
+mod connection;
 mod database;
 pub mod dialect;
 mod error;
 mod ext;
 mod fast_lock;
-pub mod function;
+mod function;
 #[cfg(not(any(feature = "fuzz", feature = "bench")))]
 mod functions;
 mod incremental;
@@ -84,88 +77,64 @@ mod series;
 mod stack;
 mod statement;
 mod stats;
+#[allow(dead_code)]
 #[cfg(feature = "time")]
 mod time;
 mod translate;
-pub mod trigger_body;
 mod util;
 #[cfg(feature = "uuid")]
 mod uuid;
 #[cfg(not(any(feature = "fuzz", feature = "bench")))]
 mod vdbe;
-pub mod vtab;
+mod vtab;
 
+pub use function::Func;
 #[cfg(any(feature = "fuzz", feature = "bench"))]
 pub use function::MathFunc;
-pub use function::{Deterministic, ExternalFunc, Func, ScalarFunc};
-/// The ENCODE of the built-in date and time types, also used by the PostgreSQL
-/// frontend to check input in `pg_input_is_valid`.
 /// The printf engine backing the SQL printf()/format() functions, also used
 /// by the C API's sqlite3_mprintf/sqlite3_snprintf so both share one
 /// formatting implementation.
 pub use functions::printf::{exec_printf_values, printf_c_arg_plan, PrintfCArg};
 
-use crate::ast::Cmd;
 use crate::{
     busy::{BusyHandler, BusyHandlerCallback},
+    incremental::view::AllViewsTxState,
     index_method::IndexMethod,
     schema::Trigger,
+    storage::encryption::AtomicCipherMode,
     sync::{atomic::AtomicBool, Arc, RwLock},
+    translate::emitter::TransactionMode,
     vdbe::metrics::ConnectionMetrics,
 };
-pub use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use core::str;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use schema::Schema;
 use std::time::Duration;
 use storage::sqlite3_ondisk::PageSize;
 use tracing::instrument;
-pub use translate::alter::REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED;
-pub use translate::collate::{
-    GENERATION_EXPRESSION_NOT_IMMUTABLE, INDEX_EXPRESSION_NOT_IMMUTABLE,
-    INDEX_PREDICATE_NOT_IMMUTABLE,
-};
-pub use translate::emitter::TransactionMode;
 use turso_macros::AtomicEnum;
+use turso_parser::{ast, ast::Cmd};
 
-pub use crate::ast::EqpFormat;
 pub use cdc::{
     CaptureDataChangesExt, CaptureDataChangesInfo, CaptureDataChangesMode, CdcVersion,
     CDC_VERSION_CURRENT,
 };
 #[cfg(feature = "simulator")]
 pub use connection::SubqueryUnnestingMode;
-pub(crate) use connection::TransactionState;
-pub use connection::{
-    resolve_ext_path, Connection, RemovalScope, ReparseSchemaState, Row, StepResult, StorageStats,
-    StorageStatsRead, SymbolTable,
-};
-pub use connection_hooks::{ConnectionHooks, SavepointMemo};
-pub use database::is_memory_like;
+pub use connection::{resolve_ext_path, Connection, PrepareOptions, Row, StepResult, SymbolTable};
+pub(crate) use connection::{AtomicTransactionState, TransactionState};
 #[cfg(feature = "simulator")]
 pub use database::{clear_database_registry, SharedWalTestingSnapshot};
+pub(crate) use database::{is_memory_like, DatabaseCatalog, InitState};
 pub use database::{
-    ConnectAsyncState, ConnectOpts, Database, DatabaseAllocators, DatabaseOpts, EncryptionOpts,
+    ConnectAsyncState, Database, DatabaseAllocators, DatabaseOpts, EncryptionOpts,
     OpenDbAsyncPhase, OpenDbAsyncState, OpenOptions, SharedWalCoordinationOpenTelemetryMode,
     SharedWalOpenTelemetry,
 };
-pub(crate) use database::{DatabaseCatalog, InitState};
 #[cfg(test)]
 pub(crate) use database::{DatabaseKey, RegistryEntry, DATABASE_MANAGER};
-pub use dialect::{
-    AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
-    CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateIndex, CreateMaterializedView,
-    CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
-    CreateVirtualTable, Dependent, DependentObject, Dialect, DialectChecks, DialectTyping,
-    DomainDefinition, DropColumn, DropFunction, DropIndex, DropSchema, DropSequence, DropTable,
-    DropTrigger, DropType, DropView, EnumLabelChange, FunctionScope, GrantedPrivilege, NewOwner,
-    OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger, RewrittenView,
-    SqlFunction, SqlFunctionLookup, SqliteCatalog, StatementTimes, TableText,
-    TempTriggerOfRenamedTable,
-};
-pub(crate) use error::bail_error;
-pub use error::{
-    io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
-    ErrorAction, ForeignKeyViolation, LimboError, SQLITE_CONSTRAINT_UNIQUE, SQLITE_ERROR,
-};
+pub use dialect::{Dialect, SqliteDialect};
+pub use error::{io_error, CompletionError, LimboError};
 pub use function::ContextCollationFunction;
 #[cfg(feature = "io_memory_yield")]
 pub use io::MemoryYieldIO;
@@ -186,35 +155,17 @@ pub use io::{
     CompletionType, File, GroupCompletion, MemoryIO, OpenFlags, PlatformIO, SharedBufferData,
     SyscallIO, WriteCompletion, IO,
 };
-pub use namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
-pub use numeric::{
-    decimal::{
-        fit_stored_numeric, format_numeric_text, numeric_arithmetic, numeric_function,
-        numeric_typmod_error, stored_numeric_from_text, stored_numeric_text, Decimal,
-        NumericFunction, NumericOperator,
-    },
-    double::Double,
-    Numeric,
-};
-pub use schema::load::{LoadQuery, LoadStep, QueryFailure, SchemaLoad};
-pub use security::roles::{SessionRole, UsageRole};
-pub use statement::{
-    ColumnOrigin, ColumnTypeInfo, ColumnTypeKind, Statement, StatementStatusCounter,
-};
+pub use numeric::{nonnan::NonNan, Numeric};
+pub use statement::{ColumnTypeInfo, ColumnTypeKind, Statement, StatementStatusCounter};
 pub use storage::{
     buffer_pool::BufferPool,
     database::{DatabaseStorage, IOContext},
     encryption::{CipherMode, EncryptionContext, EncryptionKey},
     page_transform::{PageCodec, PageCodecContext, PageCodecHeaderInfo, PageCodecId, PageLocation},
     pager::{Page, PageRef, Pager},
-    wal::{
-        CheckpointFrameCap, CheckpointMode, CheckpointResult, Wal, WalAutoActions, WalFile,
-        WalFileShared,
-    },
+    wal::{CheckpointMode, CheckpointResult, Wal, WalAutoActions, WalFile, WalFileShared},
 };
-pub use translate::collate::CollationSeq;
-pub use translate::expr::{walk_expr, walk_expr_mut, WalkControl};
-pub use translate::sequence::{emit_sqlite_sequence_row_read, emit_sqlite_sequence_row_write};
+pub use translate::expr::{walk_expr_mut, WalkControl};
 pub use turso_ext::ContextDestructor;
 pub use turso_macros::{
     turso_assert, turso_assert_all, turso_assert_eq, turso_assert_greater_than,
@@ -224,26 +175,13 @@ pub use turso_macros::{
     turso_assert_sometimes_less_than, turso_assert_sometimes_less_than_or_equal,
     turso_assert_unreachable, turso_debug_assert, turso_soft_unreachable,
 };
-pub use types::array_text::{
-    array_text, parse_text_array_of_texts, parse_text_array_of_texts_value, parse_text_array_value,
-    read_text_array_of_texts, text_array_literal, ArrayTextError,
-};
+pub use turso_parser::ast::EqpFormat;
 pub use types::{IOResult, Value, ValueBlob, ValueRef};
-pub use util::{
-    database_path_from_uri, rewrite_select_expressions, single_value_of, walk_schema_expressions,
-    IOExt, SchemaExprOwner,
-};
-pub use vdbe::array::{array_contains_all, array_leaves, array_values_from_any};
-pub use vdbe::array_value::ArrayValue;
-pub use vdbe::builder::{CursorType, ProgramBuilder};
-pub use vdbe::insn::{
-    to_u32, CmpInsFlags, HaltAction, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral, TypeText,
-};
-pub use vdbe::metrics::CursorWork;
+pub use util::IOExt;
 pub use vdbe::{
     builder::QueryMode, explain::EXPLAIN_COLUMNS, explain::EXPLAIN_QUERY_PLAN_COLUMNS,
-    explain::EXPLAIN_QUERY_PLAN_JSON_COLUMNS, BranchOffset, FromValueRow, PrepareContext,
-    PreparedProgram, Program, Register,
+    explain::EXPLAIN_QUERY_PLAN_JSON_COLUMNS, FromValueRow, PrepareContext, PreparedProgram,
+    Program, Register,
 };
 pub use vtab::{InternalVirtualTable, InternalVirtualTableCursor, VirtualTable};
 
@@ -258,7 +196,7 @@ pub const TEMP_DB_ID: usize = 1;
 /// First database index used for ATTACH-ed databases.
 /// SQLite reserves 0 for "main" and 1 for "temp", so attached databases
 /// start at index 2.
-const FIRST_ATTACHED_DB_ID: usize = 2;
+pub const FIRST_ATTACHED_DB_ID: usize = 2;
 
 /// Sentinel used when a SQL schema qualifier references an attached
 /// database name that cannot be resolved against the current
@@ -268,7 +206,7 @@ const FIRST_ATTACHED_DB_ID: usize = 2;
 /// `Trigger::target_database_id` so filters never accidentally match a
 /// real database. Never equal to any real db id — guaranteed by
 /// `usize::MAX`.
-const INVALID_DB_ID: usize = usize::MAX;
+pub const INVALID_DB_ID: usize = usize::MAX;
 
 /// Returns true if the database index refers to "main" or "temp"
 pub const fn is_main_or_temp_db(database_id: usize) -> bool {
@@ -306,3 +244,54 @@ pub enum TempStore {
 pub(crate) type MvStore = mvcc::MvStore<mvcc::MvccClock, alloc::DynAllocator>;
 
 pub(crate) type MvCursor = mvcc::cursor::MvccLazyCursor<mvcc::MvccClock, alloc::DynAllocator>;
+
+pub struct QueryRunner<'a> {
+    conn: &'a Arc<Connection>,
+    statements: &'a str,
+    pending_error: Option<LimboError>,
+    last_offset: usize,
+}
+
+impl<'a> QueryRunner<'a> {
+    pub(crate) fn new(conn: &'a Arc<Connection>, statements: &'a [u8]) -> Self {
+        let (statements, pending_error) = match str::from_utf8(statements) {
+            Ok(statements) => (statements, None),
+            Err(err) => (
+                "",
+                Some(LimboError::ParseError(format!(
+                    "invalid UTF-8 in SQL input: {err}"
+                ))),
+            ),
+        };
+        Self {
+            conn,
+            statements,
+            pending_error,
+            last_offset: 0,
+        }
+    }
+}
+
+impl Iterator for QueryRunner<'_> {
+    type Item = Result<Option<Statement>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(err) = self.pending_error.take() {
+            return Some(Err(err));
+        }
+
+        let remaining = &self.statements[self.last_offset..];
+        match self.conn.parse_sql(remaining) {
+            Ok((Some(cmd), byte_offset_end)) => {
+                let input = remaining[..byte_offset_end].trim();
+                self.last_offset += byte_offset_end;
+                Some(self.conn.run_cmd(cmd, input))
+            }
+            Ok((None, _)) => None,
+            Err(err) => {
+                self.last_offset = self.statements.len();
+                Some(Err(err))
+            }
+        }
+    }
+}

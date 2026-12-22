@@ -1,4 +1,3 @@
-use crate::ast::Name;
 use crate::{
     vdbe::{
         builder::ProgramBuilder,
@@ -6,9 +5,10 @@ use crate::{
     },
     Result,
 };
+use turso_parser::ast::Name;
 
 /// Emits bytecode for `SAVEPOINT <name>`.
-pub(super) fn translate_savepoint(program: &mut ProgramBuilder, name: Name) -> Result<()> {
+pub fn translate_savepoint(program: &mut ProgramBuilder, name: Name) -> Result<()> {
     program.emit_insn(Insn::Savepoint {
         op: SavepointOp::Begin,
         name: name.as_str().to_ascii_lowercase(),
@@ -17,7 +17,7 @@ pub(super) fn translate_savepoint(program: &mut ProgramBuilder, name: Name) -> R
 }
 
 /// Emits bytecode for `RELEASE [SAVEPOINT] <name>`.
-pub(super) fn translate_release(program: &mut ProgramBuilder, name: Name) -> Result<()> {
+pub fn translate_release(program: &mut ProgramBuilder, name: Name) -> Result<()> {
     program.emit_insn(Insn::Savepoint {
         op: SavepointOp::Release,
         name: name.as_str().to_ascii_lowercase(),
@@ -26,7 +26,7 @@ pub(super) fn translate_release(program: &mut ProgramBuilder, name: Name) -> Res
 }
 
 /// Emits bytecode for either full transaction rollback or `ROLLBACK TO` named savepoint.
-pub(super) fn translate_rollback(
+pub fn translate_rollback(
     program: &mut ProgramBuilder,
     _txn_name: Option<Name>,
     savepoint_name: Option<Name>,
@@ -40,8 +40,6 @@ pub(super) fn translate_rollback(
         program.emit_insn(Insn::AutoCommit {
             auto_commit: true,
             rollback: true,
-            concurrent: false,
-            read_only: false,
         });
         program.rollback();
     }

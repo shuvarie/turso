@@ -1,97 +1,49 @@
 use super::*;
 use crate::translate::{
-    plan::IndexMethodQuery, planner::determine_where_to_eval_term,
-    subquery::emit_non_from_clause_subquery,
+    plan::IndexMethodQuery, subquery::emit_non_from_clause_subqueries_for_eval_at,
 };
 
 fn condition_references_subquery(expr: &Expr, subqueries: &[NonFromClauseSubquery]) -> bool {
-    if subqueries.is_empty() {
-        return false;
-    }
-    // emit_conditions calls this function for each term at each loop. One walk
-    // that compares each subquery result with all subqueries costs less than
-    // one walk for each subquery.
-    let mut found = false;
-    let _ = walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
-        if let Expr::SubqueryResult { subquery_id, .. } = e {
-            if subqueries.iter().any(|s| s.internal_id == *subquery_id) {
-                found = true;
-                return Ok(WalkControl::SkipChildren);
-            }
-        }
-        Ok(WalkControl::Continue)
-    });
-    found
-}
-
-/// The WHERE terms of a join order, and what the condition emitter needs to
-/// know about them at each loop. [place_terms] finds it once for all the
-/// loops.
-pub(super) struct TermPlacements<'a> {
-    table_references: &'a TableReferences,
-    join_order: &'a [JoinOrderMember],
-    predicates: &'a [WhereTerm],
-    /// One [TermPlacement] for each term of `predicates`. The list keeps the
-    /// term of a query with one term, such as a lookup by key, inline.
-    terms: smallvec::SmallVec<[TermPlacement; 1]>,
-    /// Whether a table has an index method that can evaluate a term (see
-    /// [crate::translate::optimizer::plan_index_method_predicate]). It is
-    /// found when the first term is emitted: a term that a seek uses is not
-    /// emitted, and then no table needs to be looked up.
-    any_index_method: std::cell::OnceCell<bool>,
-}
-
-/// The place of one WHERE term.
-#[derive(Clone, Copy)]
-struct TermPlacement {
-    /// Whether the term reads the result of a subquery of the query.
-    references_subquery: bool,
-    /// The loop that evaluates a term that reads no subquery, or `None` when
-    /// the term is consumed or cannot be placed. The emitter places a term
-    /// that reads a subquery at each loop, because the subqueries are
-    /// evaluated between the loops.
-    eval_at: Option<EvalAt>,
-}
-
-/// Place each term of `predicates`, as [WhereTerm::should_eval_at_loop] does
-/// at each loop. A term that reads no subquery has the same place at each
-/// loop, so each loop reads it from the result.
-pub(super) fn place_terms<'a>(
-    predicates: &'a [WhereTerm],
-    join_order: &'a [JoinOrderMember],
-    subqueries: &[NonFromClauseSubquery],
-    table_references: &'a TableReferences,
-    resolver: &Resolver,
-) -> TermPlacements<'a> {
-    let terms = predicates
+    subqueries
         .iter()
-        .map(|term| {
-            let references_subquery = condition_references_subquery(&term.expr, subqueries);
-            let eval_at = if term.consumed || references_subquery {
-                None
-            } else {
-                determine_where_to_eval_term(
-                    term,
-                    join_order,
-                    subqueries,
-                    Some(table_references),
-                    resolver,
-                )
-                .ok()
-            };
-            TermPlacement {
-                references_subquery,
-                eval_at,
-            }
-        })
-        .collect();
-    TermPlacements {
-        table_references,
+        .any(|s| expr_references_subquery_id(expr, s.internal_id))
+}
+
+fn subquery_referenced_in_predicates(
+    predicates: &[WhereTerm],
+    from_outer_join: bool,
+    subquery_id: TableInternalId,
+) -> bool {
+    predicates
+        .iter()
+        .filter(|cond| cond.from_outer_join.is_some() == from_outer_join)
+        .any(|cond| expr_references_subquery_id(&cond.expr, subquery_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_correlated_subqueries(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver<'_>,
+    table_references: &TableReferences,
+    join_order: &[JoinOrderMember],
+    join_index: usize,
+    predicates: &[WhereTerm],
+    subqueries: &mut [NonFromClauseSubquery],
+    on_only: bool,
+) -> Result<()> {
+    emit_non_from_clause_subqueries_for_eval_at(
+        program,
+        resolver,
+        subqueries,
         join_order,
-        predicates,
-        terms,
-        any_index_method: std::cell::OnceCell::new(),
-    }
+        Some(table_references),
+        EvalAt::Loop(join_index),
+        |subquery| {
+            subquery.correlated
+                && (!on_only
+                    || subquery_referenced_in_predicates(predicates, true, subquery.internal_id))
+        },
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,22 +52,61 @@ enum SubqueryRefFilter {
     WithSubqueryRefs,
 }
 
-/// Emit `term`. `any_index_method` is false when no table has an index method
-/// that can evaluate the term, and then the term is emitted as an expression.
+#[allow(clippy::too_many_arguments)]
+fn emit_conditions(
+    program: &mut ProgramBuilder,
+    t_ctx: &TranslateCtx<'_>,
+    table_references: &TableReferences,
+    join_order: &[JoinOrderMember],
+    predicates: &[WhereTerm],
+    join_index: usize,
+    next: BranchOffset,
+    from_outer_join: bool,
+    subqueries: &[NonFromClauseSubquery],
+    subquery_ref_filter: SubqueryRefFilter,
+) -> Result<()> {
+    let prefiltered_terms = hash_build_prefilter_where_terms(
+        t_ctx,
+        table_references,
+        join_order,
+        predicates,
+        subqueries,
+        join_index,
+    )?;
+    for cond in predicates
+        .iter()
+        .enumerate()
+        .filter(|(cond_idx, _)| !prefiltered_terms.contains(cond_idx))
+        .map(|(_, cond)| cond)
+        .filter(|cond| cond.from_outer_join.is_some() == from_outer_join)
+        .filter(|cond| {
+            cond.should_eval_at_loop(join_index, join_order, subqueries, Some(table_references))
+        })
+        .filter(|cond| match subquery_ref_filter {
+            SubqueryRefFilter::WithoutSubqueryRefs => {
+                !condition_references_subquery(&cond.expr, subqueries)
+            }
+            SubqueryRefFilter::WithSubqueryRefs => {
+                condition_references_subquery(&cond.expr, subqueries)
+            }
+        })
+    {
+        emit_where_term(program, table_references, cond, next, &t_ctx.resolver)?;
+    }
+
+    Ok(())
+}
+
 pub(super) fn emit_where_term(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
     term: &WhereTerm,
     next: BranchOffset,
-    any_index_method: bool,
     resolver: &Resolver,
 ) -> Result<()> {
-    let index_method_predicate = if any_index_method {
+    let Some((table, query)) =
         crate::translate::optimizer::plan_index_method_predicate(term, table_references, resolver)
-    } else {
-        None
-    };
-    let Some((table, query)) = index_method_predicate else {
+    else {
         let matched = program.allocate_label();
         translate_condition_expr(
             program,
@@ -168,7 +159,7 @@ fn emit_index_method_predicate(
     program.emit_insn(Insn::OpenRead {
         cursor_id,
         root_page: query.index.root_page,
-        db: table.namespace.database_id,
+        db: table.database_id,
     });
     program.preassign_label_to_next_insn(opened);
 
@@ -199,7 +190,7 @@ fn emit_index_method_predicate(
         )?;
     }
     program.emit_insn(Insn::IndexMethodQuery {
-        db: table.namespace.database_id,
+        db: table.database_id,
         cursor_id,
         start_reg,
         count_reg: query.arguments.len() + 1,
@@ -217,7 +208,7 @@ fn emit_index_method_predicate(
         rhs: result_rowid,
         target_pc: matched,
         flags: CmpInsFlags::default(),
-        collation: CollationSeq::for_internal_values(),
+        collation: None,
     });
     program.emit_insn(Insn::Next {
         cursor_id,
@@ -264,8 +255,9 @@ pub(super) fn hash_build_prefilter_where_terms(
 pub(super) struct LoopConditionEmitter<'a, 'ctx> {
     program: &'a mut ProgramBuilder,
     t_ctx: &'a TranslateCtx<'ctx>,
-    /// The WHERE terms and the [place_terms] of each term.
-    placements: &'a TermPlacements<'a>,
+    table_references: &'a TableReferences,
+    join_order: &'a [JoinOrderMember],
+    predicates: &'a [WhereTerm],
     join_index: usize,
     condition_fail_target: BranchOffset,
     from_outer_join: bool,
@@ -273,10 +265,13 @@ pub(super) struct LoopConditionEmitter<'a, 'ctx> {
 }
 
 impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) const fn new(
         program: &'a mut ProgramBuilder,
         t_ctx: &'a TranslateCtx<'ctx>,
-        placements: &'a TermPlacements<'a>,
+        table_references: &'a TableReferences,
+        join_order: &'a [JoinOrderMember],
+        predicates: &'a [WhereTerm],
         join_index: usize,
         condition_fail_target: BranchOffset,
         from_outer_join: bool,
@@ -285,7 +280,9 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
         Self {
             program,
             t_ctx,
-            placements,
+            table_references,
+            join_order,
+            predicates,
             join_index,
             condition_fail_target,
             from_outer_join,
@@ -293,144 +290,55 @@ impl<'a, 'ctx> LoopConditionEmitter<'a, 'ctx> {
         }
     }
 
-    pub(super) fn emit(mut self) -> Result<()> {
-        self.emit_early_conditions()?;
-        self.emit_correlated_subqueries()?;
-        self.emit_late_conditions()
-    }
-
     /// Emit predicates that do not depend on subquery result registers.
     fn emit_early_conditions(&mut self) -> Result<()> {
-        self.emit_conditions(SubqueryRefFilter::WithoutSubqueryRefs)
+        emit_conditions(
+            self.program,
+            self.t_ctx,
+            self.table_references,
+            self.join_order,
+            self.predicates,
+            self.join_index,
+            self.condition_fail_target,
+            self.from_outer_join,
+            self.subqueries,
+            SubqueryRefFilter::WithoutSubqueryRefs,
+        )
     }
 
     /// Materialize correlated subqueries that become valid at this loop depth.
-    ///
-    /// A RIGHT JOIN can move a WHERE condition past the subquery's first possible
-    /// loop. The subquery must move with the condition so its input cursors are valid.
     fn emit_correlated_subqueries(&mut self) -> Result<()> {
-        let placements = self.placements;
-        let resolver = &self.t_ctx.resolver;
-        let mut subqueries_to_emit = Vec::new();
-        for (subquery_index, subquery) in self.subqueries.iter().enumerate() {
-            if subquery.has_been_evaluated()
-                || !subquery.correlated
-                || !matches!(subquery.eval_phase, SubqueryEvalPhase::BeforeLoop)
-            {
-                continue;
-            }
-
-            let mut conditions = placements
-                .predicates
-                .iter()
-                .filter(|condition| {
-                    !condition.consumed
-                        && condition.origin.is_outer_join() == self.from_outer_join
-                        && expr_references_subquery_id(&condition.expr, subquery.internal_id)
-                })
-                .peekable();
-            if conditions.peek().is_some() {
-                if conditions.any(|condition| {
-                    condition.should_eval_at_loop(
-                        self.join_index,
-                        placements.join_order,
-                        self.subqueries,
-                        Some(placements.table_references),
-                        resolver,
-                    )
-                }) {
-                    subqueries_to_emit.push(subquery_index);
-                }
-                continue;
-            }
-
-            // The non-outer pass also emits correlated subqueries used outside
-            // predicates, such as a subquery in the result list.
-            if !self.from_outer_join
-                && subquery.get_eval_at(placements.join_order, Some(placements.table_references))?
-                    == EvalAt::Loop(self.join_index)
-            {
-                subqueries_to_emit.push(subquery_index);
-            }
-        }
-
-        for subquery_index in subqueries_to_emit {
-            let subquery = &mut self.subqueries[subquery_index];
-            let subquery_plan = subquery.consume_plan(EvalAt::Loop(self.join_index));
-            let subroutine = emit_non_from_clause_subquery(
-                self.program,
-                resolver,
-                *subquery_plan,
-                &subquery.query_type,
-                true,
-            )?;
-            subquery.set_subroutine(subroutine);
-        }
-        Ok(())
+        emit_correlated_subqueries(
+            self.program,
+            &self.t_ctx.resolver,
+            self.table_references,
+            self.join_order,
+            self.join_index,
+            self.predicates,
+            self.subqueries,
+            self.from_outer_join,
+        )
     }
 
     /// Emit predicates that read registers populated by correlated subqueries.
     fn emit_late_conditions(&mut self) -> Result<()> {
-        self.emit_conditions(SubqueryRefFilter::WithSubqueryRefs)
+        emit_conditions(
+            self.program,
+            self.t_ctx,
+            self.table_references,
+            self.join_order,
+            self.predicates,
+            self.join_index,
+            self.condition_fail_target,
+            self.from_outer_join,
+            self.subqueries,
+            SubqueryRefFilter::WithSubqueryRefs,
+        )
     }
 
-    /// Emit the conditions of this loop that `subquery_ref_filter` selects.
-    fn emit_conditions(&mut self, subquery_ref_filter: SubqueryRefFilter) -> Result<()> {
-        let placements = self.placements;
-        let resolver = &self.t_ctx.resolver;
-        let prefiltered_terms = hash_build_prefilter_where_terms(
-            self.t_ctx,
-            placements.table_references,
-            placements.join_order,
-            placements.predicates,
-            self.subqueries,
-            self.join_index,
-        )?;
-        for cond in placements
-            .predicates
-            .iter()
-            .zip(&placements.terms)
-            .enumerate()
-            .filter(|(cond_idx, _)| !prefiltered_terms.contains(cond_idx))
-            .map(|(_, term)| term)
-            .filter(|(cond, _)| cond.origin.is_outer_join() == self.from_outer_join)
-            // Each loop calls this function twice, once for each filter, and a
-            // term passes the filter of only one of the two calls.
-            .filter(|(_, placement)| match subquery_ref_filter {
-                SubqueryRefFilter::WithoutSubqueryRefs => !placement.references_subquery,
-                SubqueryRefFilter::WithSubqueryRefs => placement.references_subquery,
-            })
-            .filter(|(cond, placement)| {
-                if placement.references_subquery {
-                    cond.should_eval_at_loop(
-                        self.join_index,
-                        placements.join_order,
-                        self.subqueries,
-                        Some(placements.table_references),
-                        resolver,
-                    )
-                } else {
-                    placement.eval_at == Some(EvalAt::Loop(self.join_index))
-                }
-            })
-            .map(|(cond, _)| cond)
-        {
-            let any_index_method = *placements.any_index_method.get_or_init(|| {
-                crate::translate::optimizer::any_table_has_index_method(
-                    placements.table_references,
-                    resolver,
-                )
-            });
-            emit_where_term(
-                self.program,
-                placements.table_references,
-                cond,
-                self.condition_fail_target,
-                any_index_method,
-                resolver,
-            )?;
-        }
-
-        Ok(())
+    pub(super) fn emit(mut self) -> Result<()> {
+        self.emit_early_conditions()?;
+        self.emit_correlated_subqueries()?;
+        self.emit_late_conditions()
     }
 }

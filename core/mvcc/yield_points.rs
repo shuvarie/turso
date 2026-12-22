@@ -7,9 +7,6 @@ use crate::LimboError;
 pub struct YieldPoint {
     pub ordinal: u8,
     pub point_count: u8,
-    /// The type of the yield point family. Two families can have the same number of
-    /// points, so a point of one family must not match a point of another.
-    pub family: &'static str,
 }
 
 /// External hook consulted at safe state machine boundaries to decide whether to synthesize a yield.
@@ -41,7 +38,7 @@ pub trait FailureInjector: Debug + Send + Sync {
 macro_rules! inject_transition_yield {
     ($state_machine:expr, $point:expr) => {{
         #[cfg(any(test, injected_yields))]
-        if $crate::mvcc::yield_hooks::injectors_installed() {
+        {
             use $crate::mvcc::yield_hooks::ProvidesYieldContext;
             let yield_context = $state_machine.yield_context();
             if let Some(result) = crate::mvcc::yield_hooks::maybe_inject_transition_yield(
@@ -63,7 +60,7 @@ pub(crate) use inject_transition_yield;
 macro_rules! inject_io_yield {
     ($state_machine:expr, $point:expr) => {{
         #[cfg(any(test, injected_yields))]
-        if $crate::mvcc::yield_hooks::injectors_installed() {
+        {
             use $crate::mvcc::yield_hooks::ProvidesYieldContext;
             let yield_context = $state_machine.yield_context();
             if let Some(result) = crate::mvcc::yield_hooks::maybe_inject_io_yield(
@@ -86,7 +83,7 @@ pub(crate) use inject_io_yield;
 macro_rules! inject_transition_failure {
     ($state_machine:expr, $point:expr) => {{
         #[cfg(any(test, injected_yields))]
-        if $crate::mvcc::yield_hooks::injectors_installed() {
+        {
             use $crate::mvcc::yield_hooks::ProvidesYieldContext;
             let yield_context = $state_machine.yield_context();
             if let Some(err) = crate::mvcc::yield_hooks::maybe_inject_transition_failure(

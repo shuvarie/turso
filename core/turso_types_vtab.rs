@@ -1,7 +1,6 @@
-use crate::ast;
 use crate::sync::Arc;
 use crate::sync::RwLock;
-use crate::vtab::{column_definition, InternalVirtualTable, InternalVirtualTableCursor};
+use crate::vtab::{InternalVirtualTable, InternalVirtualTableCursor};
 use crate::MAIN_DB_ID;
 use crate::{Connection, Result, Value};
 use turso_ext::{ConstraintInfo, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode};
@@ -26,15 +25,8 @@ impl InternalVirtualTable for TursoTypesTable {
         "sqlite_turso_types".to_string()
     }
 
-    fn columns(&self) -> Vec<ast::ColumnDefinition> {
-        vec![
-            column_definition("name", "TEXT"),
-            column_definition("sql", "TEXT"),
-        ]
-    }
-
-    fn superuser_only(&self) -> bool {
-        false
+    fn sql(&self) -> String {
+        "CREATE TABLE sqlite_turso_types(name TEXT, sql TEXT)".to_string()
     }
 
     fn open(&self, conn: Arc<Connection>) -> Result<Arc<RwLock<dyn InternalVirtualTableCursor>>> {
@@ -66,11 +58,10 @@ impl InternalVirtualTable for TursoTypesTable {
     }
 }
 
-struct TursoTypesCursor {
+pub struct TursoTypesCursor {
     conn: Arc<Connection>,
-    /// Snapshot of type entries: (display_name, sql_string). A built-in type
-    /// is written in Rust and has no SQL.
-    entries: Vec<(String, Option<String>)>,
+    /// Snapshot of type entries: (display_name, sql_string)
+    entries: Vec<(String, String)>,
     index: usize,
 }
 
@@ -87,16 +78,16 @@ impl TursoTypesCursor {
         self.entries.clear();
         self.conn.with_schema(MAIN_DB_ID, |schema| {
             let mut names: Vec<_> = schema
-                .type_registry()
+                .type_registry
                 .iter()
-                .filter(|(key, td)| **key == td.registry_key())
+                .filter(|(key, td)| *key == &td.name.to_lowercase())
                 .map(|(key, _)| key.clone())
                 .collect();
             names.sort();
             for name in names {
-                let td = &schema.type_registry()[&name];
+                let td = &schema.type_registry[&name];
                 let display_name = if td.params().is_empty() {
-                    td.display_name().to_string()
+                    td.name.clone()
                 } else {
                     let params: Vec<String> = td
                         .params()
@@ -106,10 +97,9 @@ impl TursoTypesCursor {
                             None => p.name.clone(),
                         })
                         .collect();
-                    format!("{}({})", td.display_name(), params.join(", "))
+                    format!("{}({})", td.name, params.join(", "))
                 };
-                let sql = (!td.is_builtin).then(|| td.to_sql().to_string());
-                self.entries.push((display_name, sql));
+                self.entries.push((display_name, td.to_sql().to_string()));
             }
         });
     }
@@ -134,7 +124,7 @@ impl InternalVirtualTableCursor for TursoTypesCursor {
         let (ref name, ref sql) = self.entries[self.index];
         match column {
             0 => Ok(Value::from_text(name.clone())),
-            1 => Ok(sql.clone().map_or(Value::Null, Value::from_text)),
+            1 => Ok(Value::from_text(sql.clone())),
             _ => Ok(Value::Null),
         }
     }

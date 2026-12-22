@@ -10,17 +10,16 @@ use std::{
 };
 
 use crate::sync::Mutex;
-use smallvec::SmallVec;
 
 use crate::{Buffer, CompletionError};
 
 /// Callback for read completions. Returns `Some(error)` if the callback detects an error
 /// (e.g., short read), which will be stored in the completion and propagated to VDBE.
-pub(crate) type ReadComplete =
+pub type ReadComplete =
     dyn Fn(Result<(Arc<Buffer>, i32), CompletionError>) -> Option<CompletionError> + Send + Sync;
-type WriteComplete = dyn Fn(Result<i32, CompletionError>) + Send + Sync;
-type SyncComplete = dyn Fn(Result<i32, CompletionError>) + Send + Sync;
-type TruncateComplete = dyn Fn(Result<i32, CompletionError>) + Send + Sync;
+pub type WriteComplete = dyn Fn(Result<i32, CompletionError>) + Send + Sync;
+pub type SyncComplete = dyn Fn(Result<i32, CompletionError>) + Send + Sync;
+pub type TruncateComplete = dyn Fn(Result<i32, CompletionError>) + Send + Sync;
 
 #[must_use]
 #[derive(Debug, Clone)]
@@ -47,29 +46,35 @@ impl Future for Completion {
 
 #[derive(Debug, Default)]
 struct ContextInner {
-    /// A waker for each task waiting on the completion. Waking the completion wakes them all.
-    wakers: SmallVec<[Waker; 1]>,
+    waker: Option<Waker>,
     // TODO: add abort signal
 }
 
-/// The wakers of the tasks that wait on a completion. A completion keeps its
-/// context inline: the completion is already behind an `Arc`, so the context
-/// needs no allocation of its own.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Context {
-    inner: Mutex<ContextInner>,
+    inner: Arc<Mutex<ContextInner>>,
 }
 
 impl ContextInner {
     pub fn new() -> Self {
-        Self::default()
+        Self { waker: None }
     }
 
-    /// Registers `waker` unless a waker of the same task is registered already. Registering
-    /// wakes no task: each waiting task keeps its waker until the completion wakes.
+    pub fn wake(&mut self) {
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+    }
+
     pub fn set_waker(&mut self, waker: &Waker) {
-        if !self.wakers.iter().any(|w| w.will_wake(waker)) {
-            self.wakers.push(waker.clone());
+        if let Some(curr_waker) = self.waker.as_mut() {
+            // only call and change waker if it would awake a different task
+            if !curr_waker.will_wake(waker) {
+                let prev_waker = std::mem::replace(curr_waker, waker.clone());
+                prev_waker.wake();
+            }
+        } else {
+            self.waker = Some(waker.clone());
         }
     }
 }
@@ -83,34 +88,24 @@ impl Default for Context {
 impl Context {
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(ContextInner::new()),
+            inner: Arc::new(Mutex::new(ContextInner::new())),
         }
     }
 
-    /// Takes the wakers under the lock and wakes them after releasing it, because a waker may
-    /// register again on the same completion from its wake.
     pub fn wake(&self) {
-        let wakers = std::mem::take(&mut self.inner.lock().wakers);
-        for waker in wakers {
-            waker.wake();
-        }
+        self.inner.lock().wake();
     }
 
     pub fn set_waker(&self, waker: &Waker) {
-        // Shuttle cannot see the std `OnceLock` that holds a completion's result, so yield here
-        // to let it finish a completion between a test of that result and this store.
-        #[cfg(shuttle)]
-        crate::thread::yield_now();
         self.inner.lock().set_waker(waker);
     }
 }
 
 pub(super) struct CompletionInner {
     completion_type: CompletionType,
-    /// None means we completed successfully. The error is boxed, because each
-    /// completion has this field and few completions fail.
+    /// None means we completed successfully
     // Thread safe with OnceLock
-    pub(super) result: crate::sync::OnceLock<Option<Box<CompletionError>>>,
+    pub(super) result: crate::sync::OnceLock<Option<CompletionError>>,
     context: Context,
     /// The group this completion belongs to, if any. `CompletionGroup::add`
     /// sets it before the completion is submitted, so by the time the
@@ -177,13 +172,10 @@ impl CompletionGroup {
         }
     }
 
-    /// Add a child. The child's own callback is what counts it into the
-    /// group, so the link has to be there before the child can finish.
-    ///
-    /// Private so that children join a group only through
-    /// [`start_in_group`], which also finishes a child whose IO failed to
-    /// start.
-    fn add(&mut self, c: &Completion) {
+    /// Add a child. Call this before the child is submitted to the IO
+    /// backend. The child's own callback is what counts it into the group,
+    /// so the link has to be there before the child can finish.
+    pub fn add(&mut self, c: &Completion) {
         self.completions.push(c.clone());
         self.inner.outstanding.fetch_add(1, Ordering::SeqCst);
         let mut parent = c.get_inner().parent.lock();
@@ -225,30 +217,6 @@ impl CompletionGroup {
     }
 }
 
-/// Adds `c` to `group`, when given, then starts its IO with `start`.
-///
-/// `c` joins the group before `start` because the IO can finish inside
-/// `start`. If `start` returns `Err`, the IO did not start and nothing else
-/// will finish `c` (see the contract on [`crate::io::File`]), so `c` is
-/// aborted here; otherwise anything waiting on the group would wait forever.
-/// Aborting only marks `c` finished with [`CompletionError::Aborted`] and runs
-/// its callback; it does not stop an IO that did start.
-pub(crate) fn start_in_group(
-    group: Option<&mut CompletionGroup>,
-    c: Completion,
-    start: impl FnOnce(Completion) -> crate::Result<Completion>,
-) -> crate::Result<Completion> {
-    let Some(group) = group else {
-        return start(c);
-    };
-    group.add(&c);
-    start(c.clone()).inspect_err(|_| {
-        if !c.finished() {
-            c.abort();
-        }
-    })
-}
-
 pub struct GroupCompletion {
     inner: Arc<GroupCompletionInner>,
 }
@@ -274,7 +242,7 @@ struct GroupCompletionInner {
 }
 
 impl GroupCompletion {
-    fn callback(&self, result: Result<i32, CompletionError>) {
+    pub fn callback(&self, result: Result<i32, CompletionError>) {
         turso_assert_eq!(
             self.inner.outstanding.load(Ordering::SeqCst),
             0,
@@ -345,13 +313,9 @@ impl Completion {
     where
         F: Fn(Result<i32, CompletionError>) + Send + Sync + 'static,
     {
-        Self::new_write_boxed(Box::new(complete))
-    }
-
-    /// [Self::new_write] for a callback that is boxed already. `new_write`
-    /// boxes its callback, so a boxed callback would need a second allocation.
-    pub(crate) fn new_write_boxed(complete: Box<WriteComplete>) -> Self {
-        Self::new(CompletionType::Write(WriteCompletion::new(complete)))
+        Self::new(CompletionType::Write(WriteCompletion::new(Box::new(
+            complete,
+        ))))
     }
 
     pub fn new_read<F>(buf: Arc<Buffer>, complete: F) -> Self
@@ -361,13 +325,10 @@ impl Completion {
             + Sync
             + 'static,
     {
-        Self::new_read_boxed(buf, Box::new(complete))
-    }
-
-    /// [Self::new_read] for a callback that is boxed already. `new_read` boxes
-    /// its callback, so a boxed callback would need a second allocation.
-    pub(crate) fn new_read_boxed(buf: Arc<Buffer>, complete: Box<ReadComplete>) -> Self {
-        Self::new(CompletionType::Read(ReadCompletion::new(buf, complete)))
+        Self::new(CompletionType::Read(ReadCompletion::new(
+            buf,
+            Box::new(complete),
+        )))
     }
     pub fn new_sync<F>(complete: F) -> Self
     where
@@ -429,23 +390,23 @@ impl Completion {
         }
     }
 
-    /// Registers the waker before testing whether the completion finished: a completion that
-    /// finishes on another thread between the test and the registration would wake no one.
     pub fn set_waker(&self, waker: &Waker) {
-        match &self.inner {
-            None => waker.wake_by_ref(),
-            Some(inner) => {
-                inner.context.set_waker(waker);
-                if self.finished() {
-                    inner.context.wake();
-                }
-            }
+        if self.finished() || self.inner.is_none() {
+            waker.wake_by_ref();
+        } else {
+            self.get_inner().context.set_waker(waker);
         }
     }
 
     pub fn succeeded(&self) -> bool {
         match &self.inner {
-            Some(inner) => inner.result.get().is_some_and(|e| e.is_none()),
+            Some(inner) => match &inner.completion_type {
+                CompletionType::Group(g) => {
+                    g.inner.outstanding.load(Ordering::SeqCst) == 0
+                        && g.inner.result.get().is_some_and(|e| e.is_none())
+                }
+                _ => inner.result.get().is_some_and(|e| e.is_none()),
+            },
             None => true,
         }
     }
@@ -459,7 +420,16 @@ impl Completion {
 
     pub fn get_error(&self) -> Option<CompletionError> {
         match &self.inner {
-            Some(inner) => inner.result.get().and_then(|res| res.as_deref().copied()),
+            Some(inner) => {
+                match &inner.completion_type {
+                    CompletionType::Group(g) => {
+                        // For groups, check the group's cached result field
+                        // (set when the last completion finishes)
+                        g.inner.result.get().and_then(|res| *res)
+                    }
+                    _ => inner.result.get().and_then(|res| *res),
+                }
+            }
             None => None,
         }
     }
@@ -467,7 +437,10 @@ impl Completion {
     /// Checks if the Completion completed or errored
     pub fn finished(&self) -> bool {
         match &self.inner {
-            Some(inner) => inner.result.get().is_some(),
+            Some(inner) => match &inner.completion_type {
+                CompletionType::Group(g) => g.inner.outstanding.load(Ordering::SeqCst) == 0,
+                _ => inner.result.get().is_some(),
+            },
             None => true,
         }
     }
@@ -525,14 +498,14 @@ impl Completion {
             };
 
             // Use callback error if present, otherwise use the original IO error
-            callback_error.or_else(|| result.err()).map(Box::new)
+            callback_error.or_else(|| result.err())
         });
         // Only the call that finished this completion counts it into its
         // group.
         if first {
             let parent = inner.parent.lock().take();
             if let Some(group) = parent {
-                group.group_one_done(inner.result.get().and_then(|e| e.as_deref().copied()));
+                group.group_one_done(inner.result.get().and_then(|e| *e));
             }
         }
         inner.context.wake();
@@ -582,7 +555,7 @@ impl ReadCompletion {
         &self.buf
     }
 
-    fn callback(&self, bytes_read: Result<i32, CompletionError>) -> Option<CompletionError> {
+    pub fn callback(&self, bytes_read: Result<i32, CompletionError>) -> Option<CompletionError> {
         (self.complete)(bytes_read.map(|b| (self.buf.clone(), b)))
     }
 
@@ -600,7 +573,7 @@ impl WriteCompletion {
         Self { complete }
     }
 
-    fn callback(&self, bytes_written: Result<i32, CompletionError>) {
+    pub fn callback(&self, bytes_written: Result<i32, CompletionError>) {
         (self.complete)(bytes_written);
     }
 }
@@ -614,7 +587,7 @@ impl SyncCompletion {
         Self { complete }
     }
 
-    fn callback(&self, res: Result<i32, CompletionError>) {
+    pub fn callback(&self, res: Result<i32, CompletionError>) {
         (self.complete)(res);
     }
 }
@@ -628,7 +601,7 @@ impl TruncateCompletion {
         Self { complete }
     }
 
-    fn callback(&self, res: Result<i32, CompletionError>) {
+    pub fn callback(&self, res: Result<i32, CompletionError>) {
         (self.complete)(res);
     }
 }
@@ -683,41 +656,6 @@ mod tests {
         let g = group.build();
         assert!(g.finished());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn group_stays_pending_until_its_callback_returns() {
-        use std::sync::{mpsc, Mutex};
-        for child_error in [None, Some(CompletionError::Aborted)] {
-            let (entered_tx, entered_rx) = mpsc::channel();
-            let (release_tx, release_rx) = mpsc::channel::<()>();
-            let entered_tx = Mutex::new(entered_tx);
-            let release_rx = Mutex::new(release_rx);
-            let mut group = CompletionGroup::new(move |_| {
-                entered_tx.lock().unwrap().send(()).unwrap();
-                release_rx.lock().unwrap().recv().unwrap();
-            });
-            let child = Completion::new_write(|_| {});
-            group.add(&child);
-            let group = group.build();
-
-            let child_clone = child.clone();
-            let completer = std::thread::spawn(move || match child_error {
-                Some(err) => child_clone.error(err),
-                None => child_clone.complete(0),
-            });
-            entered_rx.recv().unwrap();
-            assert!(!group.finished());
-            assert!(!group.succeeded());
-            assert!(!group.failed());
-            assert!(group.get_error().is_none());
-
-            release_tx.send(()).unwrap();
-            completer.join().unwrap();
-            assert!(group.finished());
-            assert_eq!(group.succeeded(), child_error.is_none());
-            assert_eq!(group.get_error(), child_error);
-        }
     }
 
     #[test]
@@ -1336,134 +1274,5 @@ mod tests {
         // Callback should only be called once
         assert_eq!(call_count.load(Ordering::SeqCst), 1);
         assert!(c.failed());
-    }
-
-    /// A waker registered while another thread completes the completion is woken in every
-    /// interleaving, including a completion that finishes after `set_waker` tested it and before
-    /// the waker was stored.
-    #[cfg(shuttle)]
-    #[test]
-    fn shuttle_set_waker_racing_complete_always_wakes() {
-        shuttle::check_dfs(
-            || {
-                let c = Completion::new_wait();
-                let task = PollingTask::new(&c);
-                let completer = {
-                    let c = c.clone();
-                    crate::thread::spawn(move || c.complete(0))
-                };
-                c.set_waker(&Waker::from(task.clone()));
-                completer.join().unwrap();
-                assert_ne!(
-                    task.wakes(),
-                    0,
-                    "the completion finished without waking its waker"
-                );
-            },
-            None,
-        );
-    }
-
-    /// A completion keeps the waker of each task that registers, wakes none of them on a later
-    /// registration, and wakes each once when it finishes.
-    #[test]
-    fn each_task_waiting_on_a_completion_is_woken_once_when_it_finishes() {
-        let c = Completion::new_wait();
-        let tasks: Vec<_> = (0..3).map(|_| PollingTask::new(&c)).collect();
-        for task in &tasks {
-            c.set_waker(&Waker::from(task.clone()));
-            // Registering the same task again keeps one waker for it.
-            c.set_waker(&Waker::from(task.clone()));
-        }
-        assert!(
-            tasks
-                .iter()
-                .all(|task| task.wakes() == 0 && Arc::strong_count(task) == 2),
-            "a registration woke or dropped another task's waker"
-        );
-        c.complete(0);
-        assert!(
-            tasks
-                .iter()
-                .all(|task| task.wakes() == 1 && Arc::strong_count(task) == 1),
-            "finishing did not wake each waker once and drop it"
-        );
-    }
-
-    /// A task that polls its completion from its wake, as an executor that polls the task inline
-    /// does: woken while the completion is pending, it registers again.
-    struct PollingTask {
-        completion: Completion,
-        wakes: AtomicUsize,
-    }
-
-    impl PollingTask {
-        fn new(completion: &Completion) -> Arc<Self> {
-            Arc::new(Self {
-                completion: completion.clone(),
-                wakes: AtomicUsize::new(0),
-            })
-        }
-
-        fn wakes(&self) -> usize {
-            self.wakes.load(Ordering::SeqCst)
-        }
-    }
-
-    impl std::task::Wake for PollingTask {
-        fn wake(self: Arc<Self>) {
-            self.wake_by_ref();
-        }
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.wakes.fetch_add(1, Ordering::SeqCst);
-            if !self.completion.finished() {
-                self.completion.set_waker(&Waker::from(self.clone()));
-            }
-        }
-    }
-
-    /// Runs `f` on another thread and returns its result, failing if it takes over 10 seconds:
-    /// a waker woken under the completion's lock deadlocks when it registers again.
-    fn run_with_timeout<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-        let (done, waited) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = done.send(f());
-        });
-        waited
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("a waker that registers again from its wake deadlocked")
-    }
-
-    /// Two tasks waiting on one completion, each registering again from its wake: the second
-    /// registration wakes neither task, and finishing wakes each once.
-    #[test]
-    fn two_tasks_polling_one_completion_from_their_wakes_are_each_woken_once() {
-        let (registered, finished) = run_with_timeout(|| {
-            let c = Completion::new_wait();
-            let (a, b) = (PollingTask::new(&c), PollingTask::new(&c));
-            c.set_waker(&Waker::from(a.clone()));
-            c.set_waker(&Waker::from(b.clone()));
-            let registered = [a.wakes(), b.wakes()];
-            c.complete(0);
-            (registered, [a.wakes(), b.wakes()])
-        });
-        assert_eq!(registered, [0, 0], "the second registration woke a task");
-        assert_eq!(finished, [1, 1], "finishing did not wake each task once");
-    }
-
-    /// A progress wake of a pending completion wakes its waker after releasing the completion's
-    /// lock, so the waker can register again, and finishing wakes it once more.
-    #[test]
-    fn a_waker_registering_again_from_a_progress_wake_does_not_deadlock() {
-        let wakes = run_with_timeout(|| {
-            let c = Completion::new_wait();
-            let task = PollingTask::new(&c);
-            c.set_waker(&Waker::from(task.clone()));
-            c.wake_progress();
-            let progressed = task.wakes();
-            c.complete(0);
-            (progressed, task.wakes())
-        });
-        assert_eq!(wakes, (1, 2));
     }
 }

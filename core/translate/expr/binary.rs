@@ -1,7 +1,6 @@
 use super::*;
-use std::borrow::Cow;
 
-#[expect(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn binary_expr_shared(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
@@ -32,51 +31,14 @@ pub(super) fn binary_expr_shared(
         return Ok(target_register);
     }
 
-    emit_row_valued_binary_expr(
-        program,
-        referenced_tables,
-        e1,
-        e2,
-        op,
-        lhs_arity,
-        target_register,
-        resolver,
-        emit_mode,
-    )
-}
-
-/// Row-valued comparisons are rare, so they get their own function that is
-/// never inlined, to keep their stack slots out of the frame of
-/// [binary_expr_shared()], which is on the stack at every level of a chain
-/// like `a + b + c`.
-#[expect(clippy::too_many_arguments)]
-#[inline(never)]
-fn emit_row_valued_binary_expr(
-    program: &mut ProgramBuilder,
-    referenced_tables: Option<&TableReferences>,
-    e1: &ast::Expr,
-    e2: &ast::Expr,
-    op: &ast::Operator,
-    lhs_arity: usize,
-    target_register: usize,
-    resolver: &Resolver,
-    emit_mode: BinaryEmitMode,
-) -> Result<usize> {
     if !supports_row_value_binary_comparison(op) {
         crate::bail_parse_error!("row value misused");
     }
 
     let lhs_reg = program.alloc_registers(lhs_arity);
     let rhs_reg = program.alloc_registers(lhs_arity);
-    translate_compared_pair(
-        program,
-        referenced_tables,
-        e1,
-        e2,
-        lhs_reg,
-        rhs_reg,
-        resolver,
-    )?;
+    translate_expr(program, referenced_tables, e1, lhs_reg, resolver)?;
+    translate_expr(program, referenced_tables, e2, rhs_reg, resolver)?;
 
     emit_binary_expr_row_valued(
         program,
@@ -88,7 +50,7 @@ fn emit_row_valued_binary_expr(
         e1,
         e2,
         referenced_tables,
-        resolver,
+        Some(resolver),
     )?;
 
     if let BinaryEmitMode::Condition(metadata) = emit_mode {
@@ -97,30 +59,8 @@ fn emit_row_valued_binary_expr(
     Ok(target_register)
 }
 
-/// Function instructions read contiguous registers start_reg..start_reg+arg_count.
-/// The operands are in registers that [resolve_expr()] chose, which can be one
-/// shared register or two registers that are not next to each other, so copy
-/// them into a contiguous pair then.
-fn contiguous_operands(program: &mut ProgramBuilder, lhs: usize, rhs: usize) -> usize {
-    if rhs == lhs + 1 {
-        return lhs;
-    }
-    let regs = program.alloc_registers(2);
-    program.emit_insn(Insn::Copy {
-        src_reg: lhs,
-        dst_reg: regs,
-        extra_amount: 0,
-    });
-    program.emit_insn(Insn::Copy {
-        src_reg: rhs,
-        dst_reg: regs + 1,
-        extra_amount: 0,
-    });
-    regs
-}
-
-#[expect(clippy::too_many_arguments)]
-fn emit_binary_expr_scalar(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_binary_expr_scalar(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     e1: &ast::Expr,
@@ -130,9 +70,10 @@ fn emit_binary_expr_scalar(
     resolver: &Resolver,
     emit_mode: BinaryEmitMode,
 ) -> Result<usize> {
-    // Equivalent expressions are reusable only when each occurrence is deterministic.
-    if exprs_are_equivalent(e1, e2) && !expr_is_nondeterministic(e1, resolver)? {
-        let shared_reg = resolve_expr(program, referenced_tables, e1, resolver)?;
+    // Check if both sides of the expression are equivalent and reuse the same register if so
+    if exprs_are_equivalent(e1, e2) {
+        let shared_reg = program.alloc_register();
+        translate_expr(program, referenced_tables, e1, shared_reg, resolver)?;
 
         match emit_mode {
             BinaryEmitMode::Value => emit_binary_insn(
@@ -144,7 +85,7 @@ fn emit_binary_expr_scalar(
                 e1,
                 e2,
                 referenced_tables,
-                resolver,
+                Some(resolver),
             )?,
             BinaryEmitMode::Condition(metadata) => emit_binary_condition_insn(
                 program,
@@ -156,22 +97,52 @@ fn emit_binary_expr_scalar(
                 e2,
                 referenced_tables,
                 metadata,
-                resolver,
+                Some(resolver),
             )?,
+        }
+        if op.is_comparison() {
+            program.reset_collation();
         }
         Ok(target_register)
     } else {
-        let (e1_reg, e2_reg) = if op.is_comparison() {
-            (
-                resolve_compared_value(program, referenced_tables, e1, e2, resolver)?,
-                resolve_compared_value(program, referenced_tables, e2, e1, resolver)?,
-            )
-        } else {
-            (
-                resolve_expr(program, referenced_tables, e1, resolver)?,
-                resolve_expr(program, referenced_tables, e2, resolver)?,
-            )
+        let e1_reg = program.alloc_registers(2);
+        let e2_reg = e1_reg + 1;
+
+        program.reset_collation();
+        translate_expr(program, referenced_tables, e1, e1_reg, resolver)?;
+        let left_collation_ctx = program.curr_collation_ctx();
+
+        program.reset_collation();
+        translate_expr(program, referenced_tables, e2, e2_reg, resolver)?;
+        let right_collation_ctx = program.curr_collation_ctx();
+
+        /*
+         * The rules for determining which collating function to use for a binary comparison
+         * operator (=, <, >, <=, >=, !=, IS, and IS NOT) are as follows:
+         *
+         * 1. If either operand has an explicit collating function assignment using the postfix COLLATE operator,
+         * then the explicit collating function is used for comparison,
+         * with precedence to the collating function of the left operand.
+         *
+         * 2. If either operand is a column, then the collating function of that column is used
+         * with precedence to the left operand. For the purposes of the previous sentence,
+         * a column name preceded by one or more unary "+" operators and/or CAST operators is still considered a column name.
+         *
+         * 3. Otherwise, the BINARY collating function is used for comparison.
+         */
+        let collation_ctx = {
+            match (left_collation_ctx, right_collation_ctx) {
+                (Some((c_left, true)), _) => Some((c_left, true)),
+                (_, Some((c_right, true))) => Some((c_right, true)),
+                (Some((c_left, from_collate_left)), None) => Some((c_left, from_collate_left)),
+                (None, Some((c_right, from_collate_right))) => Some((c_right, from_collate_right)),
+                (Some((c_left, from_collate_left)), Some((_, false))) => {
+                    Some((c_left, from_collate_left))
+                }
+                _ => None,
+            }
         };
+        program.set_collation(collation_ctx);
 
         match emit_mode {
             BinaryEmitMode::Value => emit_binary_insn(
@@ -183,7 +154,7 @@ fn emit_binary_expr_scalar(
                 e1,
                 e2,
                 referenced_tables,
-                resolver,
+                Some(resolver),
             )?,
             BinaryEmitMode::Condition(metadata) => emit_binary_condition_insn(
                 program,
@@ -195,15 +166,23 @@ fn emit_binary_expr_scalar(
                 e2,
                 referenced_tables,
                 metadata,
-                resolver,
+                Some(resolver),
             )?,
+        }
+        // Only reset collation for comparison operators, which consume it.
+        // Non-comparison operators (Concat, Add, etc.) must propagate the
+        // collation to the parent expression so that e.g.
+        //   (name COLLATE NOCASE || '') <> 'admin'
+        // correctly applies NOCASE to the Ne comparison.
+        if op.is_comparison() {
+            program.reset_collation();
         }
         Ok(target_register)
     }
 }
 
-#[expect(clippy::too_many_arguments)]
-fn emit_binary_expr_row_valued(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_binary_expr_row_valued(
     program: &mut ProgramBuilder,
     op: &ast::Operator,
     lhs_start: usize,
@@ -213,14 +192,13 @@ fn emit_binary_expr_row_valued(
     lhs_expr: &Expr,
     rhs_expr: &Expr,
     referenced_tables: Option<&TableReferences>,
-    resolver: &Resolver,
+    resolver: Option<&Resolver>,
 ) -> Result<()> {
     enum RowOrderingOp {
         Less,
         Greater,
     }
 
-    let metadata = ExprContext::new(referenced_tables, resolver);
     let mut emit_eq = |result_reg: usize, null_eq: bool| -> Result<()> {
         let null_seen_reg = if null_eq {
             None
@@ -236,8 +214,13 @@ fn emit_binary_expr_row_valued(
         let done_label = program.allocate_label();
         for i in 0..arity {
             let next_label = program.allocate_label();
-            let (affinity, collation) =
-                row_component_affinity_collation(lhs_expr, rhs_expr, i, &metadata)?;
+            let (affinity, collation) = row_component_affinity_collation(
+                lhs_expr,
+                rhs_expr,
+                i,
+                referenced_tables,
+                resolver,
+            )?;
             program.emit_insn(Insn::Eq {
                 lhs: lhs_start + i,
                 rhs: rhs_start + i,
@@ -309,8 +292,13 @@ fn emit_binary_expr_row_valued(
             let null_result_label = program.allocate_label();
             for i in 0..arity {
                 let next_cmp_label = program.allocate_label();
-                let (aff, collation) =
-                    row_component_affinity_collation(lhs_expr, rhs_expr, i, &metadata)?;
+                let (aff, collation) = row_component_affinity_collation(
+                    lhs_expr,
+                    rhs_expr,
+                    i,
+                    referenced_tables,
+                    resolver,
+                )?;
                 let lhs = lhs_start + i;
                 let rhs = rhs_start + i;
                 program.emit_insn(Insn::IsNull {
@@ -326,7 +314,7 @@ fn emit_binary_expr_row_valued(
                     rhs,
                     target_pc: next_cmp_label,
                     flags: CmpInsFlags::default().with_affinity(aff),
-                    collation: collation.clone(),
+                    collation,
                 });
                 let true_label = program.allocate_label();
                 match order_op {
@@ -402,151 +390,53 @@ fn emit_binary_expr_row_valued(
     Ok(())
 }
 
-fn invert_boolean_register(program: &mut ProgramBuilder, target_register: usize) {
+pub(super) fn invert_boolean_register(program: &mut ProgramBuilder, target_register: usize) {
     program.emit_insn(Insn::Not {
         reg: target_register,
         dest: target_register,
     });
 }
 
+pub(super) fn row_value_component_expr(expr: &Expr, idx: usize) -> Result<Option<&Expr>> {
+    match unwrap_parens(expr)? {
+        Expr::Parenthesized(exprs) if exprs.len() > 1 => Ok(exprs.get(idx).map(Box::as_ref)),
+        _ => Ok(None),
+    }
+}
+
 pub(super) fn row_component_affinity_collation(
     lhs_expr: &Expr,
     rhs_expr: &Expr,
     idx: usize,
-    metadata: &ExprContext<'_, '_>,
-) -> Result<(Affinity, CollationSeq)> {
-    let lhs_for_cmp = row_value_component_expr(lhs_expr, idx)?;
-    let rhs_for_cmp = row_value_component_expr(rhs_expr, idx)?;
+    referenced_tables: Option<&TableReferences>,
+    resolver: Option<&Resolver>,
+) -> Result<(Affinity, Option<CollationSeq>)> {
+    // If one side is a decomposable row literal and the other is not, still prefer
+    // the component that is available instead of falling back both sides.
+    // TODO: when both sides are non-decomposable row sources (e.g. subquery row-values),
+    // this falls back to whole-expression affinity/collation and cannot distinguish
+    // per-component metadata.
+    let lhs_for_cmp = row_value_component_expr(lhs_expr, idx)?.unwrap_or(lhs_expr);
+    let rhs_for_cmp = row_value_component_expr(rhs_expr, idx)?.unwrap_or(rhs_expr);
     Ok((
-        comparison_affinity(&*lhs_for_cmp, &*rhs_for_cmp, metadata),
-        comparison_collation(&lhs_for_cmp, &rhs_for_cmp, metadata)?,
+        comparison_affinity(lhs_for_cmp, rhs_for_cmp, referenced_tables, resolver),
+        comparison_collation(lhs_for_cmp, rhs_for_cmp, referenced_tables, resolver)?,
     ))
 }
 
-/// Component `idx` of a row value: an element of `(a, b)`, or one column of a
-/// row subquery's result, so each component compares with its own type. A
-/// subquery column does not bring its text collation. Any other expression
-/// stands for itself.
-pub(crate) fn row_value_component_expr(expr: &Expr, idx: usize) -> Result<Cow<'_, Expr>> {
-    match unwrap_parens(expr)? {
-        Expr::Parenthesized(exprs) if exprs.len() > 1 => {
-            Ok(exprs.get(idx).map_or(Cow::Borrowed(expr), |component| {
-                Cow::Borrowed(component.as_ref())
-            }))
-        }
-        Expr::SubqueryResult {
-            subquery_id,
-            lhs: None,
-            not_in,
-            query_type:
-                ast::SubqueryType::RowValue {
-                    result_reg_start,
-                    num_regs,
-                    column,
-                    row_count_reg,
-                },
-        } if *num_regs > 1 && idx < *num_regs => Ok(Cow::Owned(Expr::SubqueryResult {
-            subquery_id: *subquery_id,
-            lhs: None,
-            not_in: *not_in,
-            query_type: ast::SubqueryType::RowValue {
-                result_reg_start: *result_reg_start,
-                num_regs: 1,
-                column: column + idx,
-                row_count_reg: *row_count_reg,
-            },
-        })),
-        _ => Ok(Cow::Borrowed(expr)),
-    }
-}
-
-/// Writes the `len` components of the row value `expr` into the registers
-/// starting at `start_reg`. Each component is translated as one value, so a
-/// row value nested inside another is "row value misused", as in SQLite.
-pub(super) fn translate_row_value(
-    program: &mut ProgramBuilder,
+pub(super) fn comparison_collation(
+    lhs_expr: &Expr,
+    rhs_expr: &Expr,
     referenced_tables: Option<&TableReferences>,
-    expr: &Expr,
-    len: usize,
-    start_reg: usize,
-    resolver: &Resolver,
-) -> Result<()> {
-    for idx in 0..len {
-        let component = row_value_component_expr(expr, idx)?;
-        translate_expr(
-            program,
-            referenced_tables,
-            &component,
-            start_reg + idx,
-            resolver,
-        )?;
-    }
-    Ok(())
+    resolver: Option<&Resolver>,
+) -> Result<Option<CollationSeq>> {
+    let empty_tables = TableReferences::default();
+    let tables = referenced_tables.unwrap_or(&empty_tables);
+    resolve_comparison_collseq_with_resolver(lhs_expr, rhs_expr, tables, resolver)
 }
 
-/// The number of components [row_value_component_expr] splits `expr` into.
-/// As in SQLite's `sqlite3ExprVectorSize`, only `(a, b)` and a planned row
-/// subquery have more than one; every other expression is one value.
-pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
-    Ok(match unwrap_parens(expr)? {
-        Expr::Parenthesized(exprs) => exprs.len(),
-        Expr::SubqueryResult { query_type, .. } => match query_type {
-            ast::SubqueryType::RowValue { num_regs, .. } => *num_regs,
-            ast::SubqueryType::Exists { .. }
-            | ast::SubqueryType::In { .. }
-            | ast::SubqueryType::Array { .. } => 1,
-        },
-        // Its width is known once it is planned, when the expression holding
-        // it is checked again.
-        Expr::Subquery(_) => 1,
-        Expr::Between { .. }
-        | Expr::Binary(..)
-        | Expr::Case { .. }
-        | Expr::Cast { .. }
-        | Expr::Collate(..)
-        | Expr::Column { .. }
-        | Expr::Default
-        | Expr::DoublyQualified(..)
-        | Expr::Exists(_)
-        | Expr::FieldAccess { .. }
-        | Expr::FunctionCall { .. }
-        | Expr::FunctionCallStar { .. }
-        | Expr::TypedCall { .. }
-        | Expr::Id(_)
-        | Expr::InList { .. }
-        | Expr::InSelect { .. }
-        | Expr::InTable { .. }
-        | Expr::IsNull(_)
-        | Expr::Like { .. }
-        | Expr::Literal(_)
-        | Expr::TypedConst { .. }
-        | Expr::MergedColumn(_)
-        | Expr::Name(_)
-        | Expr::NotNull(_)
-        | Expr::Qualified(..)
-        | Expr::Raise(..)
-        | Expr::Register { .. }
-        | Expr::AggregateOfEnclosingQuery { .. }
-        | Expr::RowId { .. }
-        | Expr::Unary(..)
-        | Expr::Parameter(_) => 1,
-        // A typed row value has one component per field. Every other typed node is one value.
-        Expr::Typed(typed) => match typed.as_ref() {
-            ast::Typed::Row { args, .. } => args.len(),
-            _ => 1,
-        },
-        Expr::Unresolved(unresolved) => match unresolved.as_ref() {
-            ast::Unresolved::Row(args) => args.len(),
-            _ => 1,
-        },
-        Expr::Array { .. } | Expr::Subscript { .. } => {
-            unreachable!("Array and Subscript are desugared into function calls by the parser")
-        }
-    })
-}
-
-#[expect(clippy::too_many_arguments)]
-fn emit_binary_insn(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_binary_insn(
     program: &mut ProgramBuilder,
     op: &ast::Operator,
     lhs: usize,
@@ -555,33 +445,120 @@ fn emit_binary_insn(
     lhs_expr: &Expr,
     rhs_expr: &Expr,
     referenced_tables: Option<&TableReferences>,
-    resolver: &Resolver,
+    resolver: Option<&Resolver>,
 ) -> Result<()> {
-    let metadata = ExprContext::new(referenced_tables, resolver);
     let mut affinity = Affinity::Blob;
     if op.is_comparison() {
-        affinity = comparison_affinity(lhs_expr, rhs_expr, &metadata);
+        affinity = comparison_affinity(lhs_expr, rhs_expr, referenced_tables, resolver);
     }
-    let collation = || comparison_collation(lhs_expr, rhs_expr, &metadata);
+    let is_array_cmp =
+        expr_is_array(lhs_expr, referenced_tables) && expr_is_array(rhs_expr, referenced_tables);
+    let cmp_flags = || {
+        let f = CmpInsFlags::default().with_affinity(affinity);
+        if is_array_cmp {
+            f.array_cmp()
+        } else {
+            f
+        }
+    };
 
     match op {
-        ast::Operator::NotEquals
-        | ast::Operator::Equals
-        | ast::Operator::Less
-        | ast::Operator::LessEquals
-        | ast::Operator::Greater
-        | ast::Operator::GreaterEquals => {
+        ast::Operator::NotEquals => {
             let if_true_label = program.allocate_label();
             wrap_eval_jump_expr_zero_or_null(
                 program,
-                comparison_insn(
-                    op,
+                Insn::Ne {
                     lhs,
                     rhs,
-                    if_true_label,
-                    CmpInsFlags::default().with_affinity(affinity),
-                    collation()?,
-                ),
+                    target_pc: if_true_label,
+                    flags: cmp_flags(),
+                    collation: program.curr_collation(),
+                },
+                target_register,
+                if_true_label,
+                lhs,
+                rhs,
+            );
+        }
+        ast::Operator::Equals => {
+            let if_true_label = program.allocate_label();
+            wrap_eval_jump_expr_zero_or_null(
+                program,
+                Insn::Eq {
+                    lhs,
+                    rhs,
+                    target_pc: if_true_label,
+                    flags: cmp_flags(),
+                    collation: program.curr_collation(),
+                },
+                target_register,
+                if_true_label,
+                lhs,
+                rhs,
+            );
+        }
+        ast::Operator::Less => {
+            let if_true_label = program.allocate_label();
+            wrap_eval_jump_expr_zero_or_null(
+                program,
+                Insn::Lt {
+                    lhs,
+                    rhs,
+                    target_pc: if_true_label,
+                    flags: cmp_flags(),
+                    collation: program.curr_collation(),
+                },
+                target_register,
+                if_true_label,
+                lhs,
+                rhs,
+            );
+        }
+        ast::Operator::LessEquals => {
+            let if_true_label = program.allocate_label();
+            wrap_eval_jump_expr_zero_or_null(
+                program,
+                Insn::Le {
+                    lhs,
+                    rhs,
+                    target_pc: if_true_label,
+                    flags: cmp_flags(),
+                    collation: program.curr_collation(),
+                },
+                target_register,
+                if_true_label,
+                lhs,
+                rhs,
+            );
+        }
+        ast::Operator::Greater => {
+            let if_true_label = program.allocate_label();
+            wrap_eval_jump_expr_zero_or_null(
+                program,
+                Insn::Gt {
+                    lhs,
+                    rhs,
+                    target_pc: if_true_label,
+                    flags: cmp_flags(),
+                    collation: program.curr_collation(),
+                },
+                target_register,
+                if_true_label,
+                lhs,
+                rhs,
+            );
+        }
+        ast::Operator::GreaterEquals => {
+            let if_true_label = program.allocate_label();
+            wrap_eval_jump_expr_zero_or_null(
+                program,
+                Insn::Ge {
+                    lhs,
+                    rhs,
+                    target_pc: if_true_label,
+                    flags: cmp_flags(),
+                    collation: program.curr_collation(),
+                },
                 target_register,
                 if_true_label,
                 lhs,
@@ -665,18 +642,32 @@ fn emit_binary_insn(
                 dest: target_register,
             });
         }
-        ast::Operator::Is | ast::Operator::IsNot => {
+        ast::Operator::Is => {
             let if_true_label = program.allocate_label();
             wrap_eval_jump_expr(
                 program,
-                comparison_insn(
-                    op,
+                Insn::Eq {
                     lhs,
                     rhs,
-                    if_true_label,
-                    CmpInsFlags::default().with_affinity(affinity),
-                    collation()?,
-                ),
+                    target_pc: if_true_label,
+                    flags: CmpInsFlags::default().null_eq().with_affinity(affinity),
+                    collation: program.curr_collation(),
+                },
+                target_register,
+                if_true_label,
+            );
+        }
+        ast::Operator::IsNot => {
+            let if_true_label = program.allocate_label();
+            wrap_eval_jump_expr(
+                program,
+                Insn::Ne {
+                    lhs,
+                    rhs,
+                    target_pc: if_true_label,
+                    flags: CmpInsFlags::default().null_eq().with_affinity(affinity),
+                    collation: program.curr_collation(),
+                },
                 target_register,
                 if_true_label,
             );
@@ -688,35 +679,25 @@ fn emit_binary_insn(
                 ast::Operator::ArrowRightShift => JsonFunc::JsonArrowShiftExtract,
                 _ => unreachable!(),
             };
-            let start = contiguous_operands(program, lhs, rhs);
 
             program.emit_insn(Insn::Function {
                 constant_mask: 0,
-                start_reg: crate::vdbe::insn::to_u32(start),
-                dest: crate::vdbe::insn::to_u32(target_register),
-                func: FuncCtx::new(Func::Json(json_func), 2),
+                start_reg: lhs,
+                dest: target_register,
+                func: FuncCtx {
+                    func: Func::Json(json_func),
+                    arg_count: 2,
+                },
             })
         }
         ast::Operator::Concat => {
-            let lhs_is_array = is_array(lhs_expr, referenced_tables, resolver);
-            let rhs_is_array = is_array(rhs_expr, referenced_tables, resolver);
-            if lhs_is_array || rhs_is_array {
-                assert_engine_arrays(resolver);
-                // FIXME(pg-catalog): This chooses between the pg_operator entries `anyarray || anyarray`, `anyarray || anyelement` and `anyelement || anyarray` from whether an operand is an array and whether it is a NULL literal, because the AST does not carry PostgreSQL types. A lookup in pg_operator by the types of both operands, in an expression tree that carries PostgreSQL types, replaces this.
-                let mode = match (lhs_is_array, rhs_is_array) {
-                    (true, false) if !is_null_literal(rhs_expr) => {
-                        crate::vdbe::insn::ArrayConcatMode::Append
-                    }
-                    (false, true) if !is_null_literal(lhs_expr) => {
-                        crate::vdbe::insn::ArrayConcatMode::Prepend
-                    }
-                    _ => crate::vdbe::insn::ArrayConcatMode::Cat,
-                };
+            if expr_is_array(lhs_expr, referenced_tables)
+                || expr_is_array(rhs_expr, referenced_tables)
+            {
                 program.emit_insn(Insn::ArrayConcat {
                     lhs,
                     rhs,
                     dest: target_register,
-                    mode,
                 });
             } else {
                 program.emit_insn(Insn::Concat {
@@ -727,13 +708,41 @@ fn emit_binary_insn(
             }
         }
         ast::Operator::ArrayContains | ast::Operator::ArrayOverlap => {
-            let func = containment_func(op, lhs_expr, rhs_expr, referenced_tables, resolver)?;
-            let start = contiguous_operands(program, lhs, rhs);
+            if let Some(r) = resolver {
+                r.require_custom_types("Array features")?;
+            }
+            // Function instructions read contiguous registers start_reg..start_reg+arg_count.
+            // When both operands are equivalent the compiler reuses a single shared register,
+            // so we must copy it into a contiguous pair.
+            let start = if lhs == rhs {
+                let regs = program.alloc_registers(2);
+                program.emit_insn(Insn::Copy {
+                    src_reg: lhs,
+                    dst_reg: regs,
+                    extra_amount: 0,
+                });
+                program.emit_insn(Insn::Copy {
+                    src_reg: lhs,
+                    dst_reg: regs + 1,
+                    extra_amount: 0,
+                });
+                regs
+            } else {
+                lhs
+            };
+            let func = match op {
+                ast::Operator::ArrayContains => ScalarFunc::ArrayContainsAll,
+                ast::Operator::ArrayOverlap => ScalarFunc::ArrayOverlap,
+                _ => unreachable!(),
+            };
             program.emit_insn(Insn::Function {
                 constant_mask: 0,
-                start_reg: crate::vdbe::insn::to_u32(start),
-                dest: crate::vdbe::insn::to_u32(target_register),
-                func: FuncCtx::new(func, 2),
+                start_reg: start,
+                dest: target_register,
+                func: FuncCtx {
+                    func: Func::Scalar(func),
+                    arg_count: 2,
+                },
             });
         }
         other_unimplemented => todo!("{:?}", other_unimplemented),
@@ -742,8 +751,106 @@ fn emit_binary_insn(
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
-fn emit_binary_condition_insn(
+/// Check if an expression is known to produce an array value.
+pub(crate) fn expr_is_array(expr: &Expr, referenced_tables: Option<&TableReferences>) -> bool {
+    match expr {
+        Expr::Column { table, column, .. } => {
+            if let Some(tables) = referenced_tables {
+                tables
+                    .find_table_by_internal_id(*table)
+                    .map(|(_, t)| t)
+                    .and_then(|t| t.get_column_at(*column))
+                    .is_some_and(|col| col.is_array())
+            } else {
+                false
+            }
+        }
+        Expr::FunctionCall { name, args, .. } => {
+            if let Ok(Some(f)) = Func::resolve_function(name.as_str(), args.len()) {
+                match &f {
+                    Func::Scalar(sf) if sf.returns_array_blob() => return true,
+                    Func::Agg(AggFunc::ArrayAgg) => return true,
+                    _ => {}
+                }
+            }
+            // Wrapper functions that pass through an array value
+            match name.as_str().to_lowercase().as_str() {
+                "coalesce" | "ifnull" | "min" | "max" => {
+                    args.iter().any(|a| expr_is_array(a, referenced_tables))
+                }
+                "iif" => {
+                    // args: condition, then_val, else_val
+                    args.get(1)
+                        .is_some_and(|a| expr_is_array(a, referenced_tables))
+                        || args
+                            .get(2)
+                            .is_some_and(|a| expr_is_array(a, referenced_tables))
+                }
+                "nullif" => args
+                    .first()
+                    .is_some_and(|a| expr_is_array(a, referenced_tables)),
+                "array_element" => {
+                    // Subscripting a multi-dim array yields a lower-dim array
+                    if let Some(tables) = referenced_tables {
+                        args.first()
+                            .is_some_and(|a| expr_array_dimensions(a, tables) > 1)
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        }
+        Expr::Array { .. } | Expr::Subscript { .. } => {
+            unreachable!("Array and Subscript are desugared into function calls by the parser")
+        }
+        Expr::Binary(lhs, ast::Operator::Concat, rhs) => {
+            expr_is_array(lhs, referenced_tables) || expr_is_array(rhs, referenced_tables)
+        }
+        Expr::Case {
+            when_then_pairs,
+            else_expr,
+            ..
+        } => {
+            when_then_pairs
+                .iter()
+                .any(|(_, then_expr)| expr_is_array(then_expr, referenced_tables))
+                || else_expr
+                    .as_ref()
+                    .is_some_and(|e| expr_is_array(e, referenced_tables))
+        }
+        _ => false,
+    }
+}
+
+/// Return the number of array dimensions for an expression, or 0 for non-array.
+pub(super) fn expr_array_dimensions(expr: &Expr, tables: &TableReferences) -> u32 {
+    match expr {
+        Expr::Column { table, column, .. } => tables
+            .find_table_by_internal_id(*table)
+            .map(|(_, t)| t)
+            .and_then(|t| t.get_column_at(*column))
+            .map(|col| col.array_dimensions())
+            .unwrap_or(0),
+        Expr::FunctionCall { name, args, .. }
+            if name.as_str().eq_ignore_ascii_case("array_element") =>
+        {
+            let d = args
+                .first()
+                .map(|a| expr_array_dimensions(a, tables))
+                .unwrap_or(0);
+            d.saturating_sub(1)
+        }
+        Expr::FunctionCall { name, .. } if name.as_str().eq_ignore_ascii_case("array") => 1,
+        Expr::Subscript { .. } | Expr::Array { .. } => {
+            unreachable!("Array and Subscript are desugared into function calls by the parser")
+        }
+        _ => 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_binary_condition_insn(
     program: &mut ProgramBuilder,
     op: &ast::Operator,
     lhs: usize,
@@ -753,26 +860,12 @@ fn emit_binary_condition_insn(
     rhs_expr: &Expr,
     referenced_tables: Option<&TableReferences>,
     condition_metadata: ConditionMetadata,
-    resolver: &Resolver,
+    resolver: Option<&Resolver>,
 ) -> Result<()> {
-    if !op.is_comparison() {
-        // The other operators give a value, so the jump tests that value.
-        emit_binary_insn(
-            program,
-            op,
-            lhs,
-            rhs,
-            target_register,
-            lhs_expr,
-            rhs_expr,
-            referenced_tables,
-            resolver,
-        )?;
-        emit_cond_jump(program, condition_metadata, target_register);
-        return Ok(());
+    let mut affinity = Affinity::Blob;
+    if op.is_comparison() {
+        affinity = comparison_affinity(lhs_expr, rhs_expr, referenced_tables, resolver);
     }
-    let metadata = ExprContext::new(referenced_tables, resolver);
-    let affinity = comparison_affinity(lhs_expr, rhs_expr, &metadata);
 
     let opposite_op = match op {
         ast::Operator::NotEquals => ast::Operator::Equals,
@@ -783,7 +876,7 @@ fn emit_binary_condition_insn(
         ast::Operator::GreaterEquals => ast::Operator::Less,
         ast::Operator::Is => ast::Operator::IsNot,
         ast::Operator::IsNot => ast::Operator::Is,
-        other => unreachable!("{other:?} is not a comparison operator"),
+        other => *other,
     };
 
     // For conditional jumps we need to use the opposite comparison operator
@@ -794,15 +887,24 @@ fn emit_binary_condition_insn(
     // when evaluating "x=1", because we are jumping over the "y=2" condition, and if the condition
     // is false we move on to the "y=2" condition without jumping.
     let op_to_use = if condition_metadata.jump_if_condition_is_true {
-        op
+        *op
     } else {
-        &opposite_op
+        opposite_op
     };
 
-    // Set the "jump if NULL" flag when the NULL target is the jump target: the
-    // false target in WHERE, and the true target in a CHECK constraint.
+    // Set the "jump if NULL" flag when the NULL target matches the jump target.
+    // When jump_if_condition_is_true: we jump on true, so set jump_if_null when NULL should also jump (e.g. CHECK constraints in integrity_check).
+    // When !jump_if_condition_is_true: we jump on false, so set jump_if_null when NULL should also jump (standard SQL 3-valued logic).
     let mut flags = CmpInsFlags::default().with_affinity(affinity);
-    if condition_metadata.null_jumps() {
+    if expr_is_array(lhs_expr, referenced_tables) && expr_is_array(rhs_expr, referenced_tables) {
+        flags = flags.array_cmp();
+    }
+    if condition_metadata.jump_if_condition_is_true {
+        if condition_metadata.jump_target_when_null == condition_metadata.jump_target_when_true {
+            flags = flags.jump_if_null()
+        }
+    } else if condition_metadata.jump_target_when_null == condition_metadata.jump_target_when_false
+    {
         flags = flags.jump_if_null()
     };
 
@@ -812,131 +914,260 @@ fn emit_binary_condition_insn(
         condition_metadata.jump_target_when_false
     };
 
-    program.emit_insn(comparison_insn(
-        op_to_use,
-        lhs,
-        rhs,
-        target_pc,
-        flags,
-        comparison_collation(lhs_expr, rhs_expr, &metadata)?,
-    ));
-    Ok(())
-}
-
-/// The instruction that jumps to `target_pc` when `lhs op rhs` is true. `op`
-/// is a comparison operator: `=`, `!=`, `<`, `<=`, `>`, `>=`, `IS` or
-/// `IS NOT`. `IS` and `IS NOT` compare NULL as equal to NULL.
-fn comparison_insn(
-    op: &ast::Operator,
-    lhs: usize,
-    rhs: usize,
-    target_pc: BranchOffset,
-    flags: CmpInsFlags,
-    collation: CollationSeq,
-) -> Insn {
-    match op {
-        ast::Operator::Equals => Insn::Eq {
-            lhs,
-            rhs,
-            target_pc,
-            flags,
-            collation,
-        },
-        ast::Operator::NotEquals => Insn::Ne {
-            lhs,
-            rhs,
-            target_pc,
-            flags,
-            collation,
-        },
-        ast::Operator::Less => Insn::Lt {
-            lhs,
-            rhs,
-            target_pc,
-            flags,
-            collation,
-        },
-        ast::Operator::LessEquals => Insn::Le {
-            lhs,
-            rhs,
-            target_pc,
-            flags,
-            collation,
-        },
-        ast::Operator::Greater => Insn::Gt {
-            lhs,
-            rhs,
-            target_pc,
-            flags,
-            collation,
-        },
-        ast::Operator::GreaterEquals => Insn::Ge {
-            lhs,
-            rhs,
-            target_pc,
-            flags,
-            collation,
-        },
-        ast::Operator::Is => Insn::Eq {
-            lhs,
-            rhs,
-            target_pc,
-            flags: flags.null_eq(),
-            collation,
-        },
-        ast::Operator::IsNot => Insn::Ne {
-            lhs,
-            rhs,
-            target_pc,
-            flags: flags.null_eq(),
-            collation,
-        },
-        other => unreachable!("{other:?} is not a comparison operator"),
-    }
-}
-
-/// The function that runs `lhs @> rhs` or `lhs && rhs`. When neither operand
-/// of `@>` is an array, the function of the dialect runs it, if the dialect
-/// has one: PostgreSQL's `@>` also compares jsonb values. The types of the
-/// operands are known only here, not when the statement is parsed.
-///
-/// FIXME(pg-catalog): This chooses between the pg_operator entries `anyarray @> anyarray` and `jsonb @> jsonb` from whether an operand is an array, because the AST does not carry PostgreSQL types. A lookup in pg_operator by the types of both operands, in an expression tree that carries PostgreSQL types, replaces this.
-fn containment_func(
-    op: &ast::Operator,
-    lhs_expr: &Expr,
-    rhs_expr: &Expr,
-    referenced_tables: Option<&TableReferences>,
-    resolver: &Resolver,
-) -> Result<Func> {
-    if matches!(op, ast::Operator::ArrayContains)
-        && !is_array(lhs_expr, referenced_tables, resolver)
-        && !is_array(rhs_expr, referenced_tables, resolver)
-    {
-        if let Some(name) = resolver.catalog.dialect.json_contains_function() {
-            let func = resolver.resolve_function(name, 2)?;
-            return Ok(func.unwrap_or_else(|| {
-                panic!("the dialect gives {name}() for @>, but no function has that name")
-            }));
+    // For conditional jumps that don't have a clear "opposite op" (e.g. x+y), we check whether the result is nonzero/nonnull
+    // (or zero/null) depending on the condition metadata.
+    let eval_result = |program: &mut ProgramBuilder, result_reg: usize| {
+        if condition_metadata.jump_if_condition_is_true {
+            program.emit_insn(Insn::If {
+                reg: result_reg,
+                target_pc,
+                jump_if_null: false,
+            });
+        } else {
+            program.emit_insn(Insn::IfNot {
+                reg: result_reg,
+                target_pc,
+                jump_if_null: true,
+            });
         }
+    };
+
+    match op_to_use {
+        ast::Operator::NotEquals => {
+            program.emit_insn(Insn::Ne {
+                lhs,
+                rhs,
+                target_pc,
+                flags,
+                collation: program.curr_collation(),
+            });
+        }
+        ast::Operator::Equals => {
+            program.emit_insn(Insn::Eq {
+                lhs,
+                rhs,
+                target_pc,
+                flags,
+                collation: program.curr_collation(),
+            });
+        }
+        ast::Operator::Less => {
+            program.emit_insn(Insn::Lt {
+                lhs,
+                rhs,
+                target_pc,
+                flags,
+                collation: program.curr_collation(),
+            });
+        }
+        ast::Operator::LessEquals => {
+            program.emit_insn(Insn::Le {
+                lhs,
+                rhs,
+                target_pc,
+                flags,
+                collation: program.curr_collation(),
+            });
+        }
+        ast::Operator::Greater => {
+            program.emit_insn(Insn::Gt {
+                lhs,
+                rhs,
+                target_pc,
+                flags,
+                collation: program.curr_collation(),
+            });
+        }
+        ast::Operator::GreaterEquals => {
+            program.emit_insn(Insn::Ge {
+                lhs,
+                rhs,
+                target_pc,
+                flags,
+                collation: program.curr_collation(),
+            });
+        }
+        ast::Operator::Is => {
+            program.emit_insn(Insn::Eq {
+                lhs,
+                rhs,
+                target_pc,
+                flags: flags.null_eq(),
+                collation: program.curr_collation(),
+            });
+        }
+        ast::Operator::IsNot => {
+            program.emit_insn(Insn::Ne {
+                lhs,
+                rhs,
+                target_pc,
+                flags: flags.null_eq(),
+                collation: program.curr_collation(),
+            });
+        }
+        ast::Operator::Add => {
+            program.emit_insn(Insn::Add {
+                lhs,
+                rhs,
+                dest: target_register,
+            });
+            eval_result(program, target_register);
+        }
+        ast::Operator::Subtract => {
+            program.emit_insn(Insn::Subtract {
+                lhs,
+                rhs,
+                dest: target_register,
+            });
+            eval_result(program, target_register);
+        }
+        ast::Operator::Multiply => {
+            program.emit_insn(Insn::Multiply {
+                lhs,
+                rhs,
+                dest: target_register,
+            });
+            eval_result(program, target_register);
+        }
+        ast::Operator::Divide => {
+            program.emit_insn(Insn::Divide {
+                lhs,
+                rhs,
+                dest: target_register,
+            });
+            eval_result(program, target_register);
+        }
+        ast::Operator::Modulus => {
+            program.emit_insn(Insn::Remainder {
+                lhs,
+                rhs,
+                dest: target_register,
+            });
+            eval_result(program, target_register);
+        }
+        ast::Operator::And => {
+            program.emit_insn(Insn::And {
+                lhs,
+                rhs,
+                dest: target_register,
+            });
+            eval_result(program, target_register);
+        }
+        ast::Operator::Or => {
+            program.emit_insn(Insn::Or {
+                lhs,
+                rhs,
+                dest: target_register,
+            });
+            eval_result(program, target_register);
+        }
+        ast::Operator::BitwiseAnd => {
+            program.emit_insn(Insn::BitAnd {
+                lhs,
+                rhs,
+                dest: target_register,
+            });
+            eval_result(program, target_register);
+        }
+        ast::Operator::BitwiseOr => {
+            program.emit_insn(Insn::BitOr {
+                lhs,
+                rhs,
+                dest: target_register,
+            });
+            eval_result(program, target_register);
+        }
+        ast::Operator::RightShift => {
+            program.emit_insn(Insn::ShiftRight {
+                lhs,
+                rhs,
+                dest: target_register,
+            });
+            eval_result(program, target_register);
+        }
+        ast::Operator::LeftShift => {
+            program.emit_insn(Insn::ShiftLeft {
+                lhs,
+                rhs,
+                dest: target_register,
+            });
+            eval_result(program, target_register);
+        }
+        #[cfg(feature = "json")]
+        op @ (ast::Operator::ArrowRight | ast::Operator::ArrowRightShift) => {
+            let json_func = match op {
+                ast::Operator::ArrowRight => JsonFunc::JsonArrowExtract,
+                ast::Operator::ArrowRightShift => JsonFunc::JsonArrowShiftExtract,
+                _ => unreachable!(),
+            };
+
+            program.emit_insn(Insn::Function {
+                constant_mask: 0,
+                start_reg: lhs,
+                dest: target_register,
+                func: FuncCtx {
+                    func: Func::Json(json_func),
+                    arg_count: 2,
+                },
+            });
+            eval_result(program, target_register);
+        }
+        ast::Operator::Concat => {
+            if expr_is_array(lhs_expr, referenced_tables)
+                || expr_is_array(rhs_expr, referenced_tables)
+            {
+                program.emit_insn(Insn::ArrayConcat {
+                    lhs,
+                    rhs,
+                    dest: target_register,
+                });
+            } else {
+                program.emit_insn(Insn::Concat {
+                    lhs,
+                    rhs,
+                    dest: target_register,
+                });
+            }
+            eval_result(program, target_register);
+        }
+        ast::Operator::ArrayContains | ast::Operator::ArrayOverlap => {
+            if let Some(r) = resolver {
+                r.require_custom_types("Array features")?;
+            }
+            let start = if lhs == rhs {
+                let regs = program.alloc_registers(2);
+                program.emit_insn(Insn::Copy {
+                    src_reg: lhs,
+                    dst_reg: regs,
+                    extra_amount: 0,
+                });
+                program.emit_insn(Insn::Copy {
+                    src_reg: lhs,
+                    dst_reg: regs + 1,
+                    extra_amount: 0,
+                });
+                regs
+            } else {
+                lhs
+            };
+            let func = match op {
+                ast::Operator::ArrayContains => ScalarFunc::ArrayContainsAll,
+                ast::Operator::ArrayOverlap => ScalarFunc::ArrayOverlap,
+                _ => unreachable!(),
+            };
+            program.emit_insn(Insn::Function {
+                constant_mask: 0,
+                start_reg: start,
+                dest: target_register,
+                func: FuncCtx {
+                    func: Func::Scalar(func),
+                    arg_count: 2,
+                },
+            });
+            eval_result(program, target_register);
+        }
+        other_unimplemented => todo!("{:?}", other_unimplemented),
     }
-    resolver.require_custom_types("Array features")?;
-    Ok(Func::Scalar(match op {
-        ast::Operator::ArrayContains => ScalarFunc::ArrayContainsAll,
-        ast::Operator::ArrayOverlap => ScalarFunc::ArrayOverlap,
-        _ => unreachable!("only @> and && run an array function"),
-    }))
-}
 
-pub(super) fn is_null_literal(expr: &Expr) -> bool {
-    matches!(expr, Expr::Literal(ast::Literal::Null))
-}
-
-/// Whether `expr` is an array, or a value of a type whose values are arrays,
-/// such as int2vector.
-fn is_array(expr: &Expr, referenced_tables: Option<&TableReferences>, resolver: &Resolver) -> bool {
-    array_valued_type(
-        type_of(expr, &TypeEnv::new(referenced_tables, resolver)),
-        resolver.schema(),
-    )
-    .is_array()
+    Ok(())
 }

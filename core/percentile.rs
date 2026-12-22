@@ -1,6 +1,6 @@
 use turso_ext::{AggFunc, AggregateDerive, ExtensionApi, Value};
 
-pub(crate) fn register_extension(ext_api: &mut ExtensionApi) {
+pub fn register_extension(ext_api: &mut ExtensionApi) {
     unsafe {
         Median::register_Median(ext_api);
         Percentile::register_Percentile(ext_api);

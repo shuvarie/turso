@@ -235,7 +235,6 @@ impl<'a, B: LogBufferExt + ?Sized> LogSerializer<'a, B> {
         Ok(())
     }
 
-    #[cfg(feature = "conn_raw_api")]
     pub(super) fn insert_portable_extension(
         &mut self,
         offset: usize,
@@ -290,9 +289,8 @@ impl<'a, B: LogBufferExt + ?Sized> LogSerializer<'a, B> {
     ///
     /// Layout: tag(1) | flags(1) | table_id(4) | payload_len(varint) | payload.
     #[inline(always)]
-    pub(in crate::mvcc) fn serialize_op_entry(
+    pub(crate) fn serialize_op_entry(
         &mut self,
-        row_id: &RowID,
         row_version: &RowVersion,
         portable_extension: Option<&[u8]>,
     ) -> Result<()> {
@@ -306,7 +304,7 @@ impl<'a, B: LogBufferExt + ?Sized> LogSerializer<'a, B> {
             flags |= OP_FLAG_PORTABLE_EXTENSION;
         }
 
-        let table_id_i64: i64 = row_id.table_id.into();
+        let table_id_i64: i64 = row_version.row.id.table_id.into();
         turso_assert!(
             table_id_i64 < 0,
             "table_id_i64 should be negative, but got {table_id_i64}"
@@ -318,9 +316,9 @@ impl<'a, B: LogBufferExt + ?Sized> LogSerializer<'a, B> {
         let table_id = (table_id_i64 as i32).to_le_bytes();
         let portable_extension = portable_extension.filter(|extension| !extension.is_empty());
 
-        match (&row_id.row_id, is_delete) {
+        match (&row_version.row.id.row_id, is_delete) {
             (&RowKey::Int(rowid), false) => {
-                let record = row_version.payload(row_id);
+                let record = row_version.row.payload();
                 let rowid = rowid as u64;
                 let payload_len = varint_len(rowid)
                     .checked_add(record.len())
@@ -353,7 +351,7 @@ impl<'a, B: LogBufferExt + ?Sized> LogSerializer<'a, B> {
                 )?;
             }
             (RowKey::Record(_), is_delete) => {
-                let key = row_version.payload(row_id);
+                let key = row_version.row.payload();
                 log_write!(
                     self,
                     [
@@ -376,10 +374,7 @@ impl<'a, B: LogBufferExt + ?Sized> LogSerializer<'a, B> {
     }
 
     #[inline(always)]
-    pub(in crate::mvcc) fn serialize_header_entry(
-        &mut self,
-        header: &DatabaseHeader,
-    ) -> Result<()> {
+    pub(crate) fn serialize_header_entry(&mut self, header: &DatabaseHeader) -> Result<()> {
         // Header operations use tag-only addressing (table_id=0, flags=0).
         log_write!(
             self,
@@ -394,13 +389,13 @@ impl<'a, B: LogBufferExt + ?Sized> LogSerializer<'a, B> {
     }
 
     #[inline(always)]
-    pub(super) fn serialize_tx_trailer(&mut self, crc: u32) -> Result<()> {
+    pub(crate) fn serialize_tx_trailer(&mut self, crc: u32) -> Result<()> {
         log_write!(self, [crc.to_le_bytes(), END_MAGIC.to_le_bytes()])
     }
 }
 
 impl<B: LogBufferExt + ?Sized> LogSerializer<'_, B> {
-    pub(super) fn encrypt_payload_in_place(&mut self, payload: EncryptedPayload<'_>) -> Result<()> {
+    pub(crate) fn encrypt_payload_in_place(&mut self, payload: EncryptedPayload<'_>) -> Result<()> {
         let tag_size = payload.enc_ctx.tag_size();
         let nonce_size = payload.enc_ctx.nonce_size();
         let on_disk_size = encrypted_payload_blob_size(
@@ -482,9 +477,8 @@ impl<B: LogBufferExt + ?Sized> LogSerializer<'_, B> {
     }
 }
 
-#[cfg(feature = "conn_raw_api")]
 impl LogSerializer<'_, Vec<u8>> {
-    pub(in crate::mvcc) fn encode_delete_portable_extension(
+    pub(crate) fn encode_delete_portable_extension(
         identity_record: Option<&[u8]>,
         pk_record: Option<&[u8]>,
         rowid: Option<i64>,
@@ -535,10 +529,8 @@ impl LogBufferWrite for SqliteVarint {
     }
 }
 
-#[cfg(feature = "conn_raw_api")]
 pub(crate) struct ProtoVarint(pub(crate) u64);
 
-#[cfg(feature = "conn_raw_api")]
 impl LogBufferWrite for ProtoVarint {
     #[inline(always)]
     fn into_chunks(self) -> impl LogChunkStream {
@@ -558,38 +550,31 @@ impl LogBufferWrite for ProtoVarint {
     }
 }
 
-#[cfg(feature = "conn_raw_api")]
 pub(crate) const PROTO_WIRE_VARINT: u64 = 0;
-#[cfg(feature = "conn_raw_api")]
 pub(crate) const PROTO_WIRE_LENGTH_DELIMITED: u64 = 2;
 
-#[cfg(feature = "conn_raw_api")]
 pub(crate) struct ProtoKey {
     field: u64,
     wire_type: u64,
 }
 
-#[cfg(feature = "conn_raw_api")]
 impl ProtoKey {
     pub(crate) fn new(field: u64, wire_type: u64) -> Self {
         Self { field, wire_type }
     }
 }
 
-#[cfg(feature = "conn_raw_api")]
 impl LogBufferWrite for ProtoKey {
     fn into_chunks(self) -> impl LogChunkStream {
         ProtoVarint((self.field << 3) | self.wire_type).into_chunks()
     }
 }
 
-#[cfg(feature = "conn_raw_api")]
 pub(crate) struct ProtoSint64 {
     field: u64,
     value: i64,
 }
 
-#[cfg(feature = "conn_raw_api")]
 impl ProtoSint64 {
     pub(crate) fn new(field: u64, value: i64) -> Self {
         Self { field, value }
@@ -600,7 +585,6 @@ impl ProtoSint64 {
     }
 }
 
-#[cfg(feature = "conn_raw_api")]
 impl LogBufferWrite for ProtoSint64 {
     fn into_chunks(self) -> impl LogChunkStream {
         let zigzag = self.zigzag();
@@ -636,7 +620,6 @@ fn log_buffer_len_mismatch() -> LimboError {
     LimboError::InternalError("logical log serialization length mismatch".to_string())
 }
 
-#[cfg(feature = "conn_raw_api")]
 fn proto_varint_len(mut value: u64) -> usize {
     let mut len = 1;
     while value >= 0x80 {
@@ -646,7 +629,6 @@ fn proto_varint_len(mut value: u64) -> usize {
     len
 }
 
-#[cfg(feature = "conn_raw_api")]
 /// Context needed to find the stable raw-log cursor encoded in a portable payload.
 pub(super) struct PortableEndOffsetCtx {
     pub(super) write_offset: u64,
@@ -657,7 +639,6 @@ pub(super) struct PortableEndOffsetCtx {
     pub(super) encryption_overhead: Option<(usize, usize)>,
 }
 
-#[cfg(feature = "conn_raw_api")]
 #[derive(Clone, Copy)]
 pub(super) struct PortableChangePayload<'a> {
     end_offset: u64,
@@ -665,7 +646,6 @@ pub(super) struct PortableChangePayload<'a> {
     encoded_metadata: &'a [u8],
 }
 
-#[cfg(feature = "conn_raw_api")]
 impl<'a> PortableChangePayload<'a> {
     fn new(end_offset: u64, commit_ts: u64, encoded_metadata: &'a [u8]) -> Self {
         Self {
@@ -756,7 +736,6 @@ impl<'a> PortableChangePayload<'a> {
     }
 }
 
-#[cfg(feature = "conn_raw_api")]
 impl<'payload> LogBufferWrite for PortableChangePayload<'payload> {
     fn into_chunks(self) -> impl LogChunkStream {
         let body_len = self
@@ -772,14 +751,12 @@ impl<'payload> LogBufferWrite for PortableChangePayload<'payload> {
     }
 }
 
-#[cfg(feature = "conn_raw_api")]
 pub(super) struct ExtensionRecord<P> {
     extension_type: u16,
     extension_flags: u16,
     payload: P,
 }
 
-#[cfg(feature = "conn_raw_api")]
 impl<P> ExtensionRecord<P> {
     pub(super) fn new(extension_type: u16, extension_flags: u16, payload: P) -> Self {
         Self {
@@ -790,7 +767,6 @@ impl<P> ExtensionRecord<P> {
     }
 }
 
-#[cfg(feature = "conn_raw_api")]
 pub(super) fn extension_record_len(
     record: &ExtensionRecord<PortableChangePayload<'_>>,
 ) -> Result<usize> {
@@ -806,7 +782,7 @@ pub(super) fn extension_record_len(
         .ok_or_else(log_buffer_len_overflow)
 }
 
-pub(super) struct EncryptedPayload<'a> {
+pub(crate) struct EncryptedPayload<'a> {
     pub(super) enc_ctx: &'a EncryptionContext,
     pub(super) payload_start: usize,
     pub(super) plaintext_size: usize,
@@ -820,7 +796,6 @@ pub(super) struct EncryptedPayload<'a> {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "conn_raw_api")]
     #[test]
     fn fragment_chunks_preserve_wire_format() {
         let metadata = [3];
@@ -861,7 +836,6 @@ mod tests {
         assert_eq!(buffer, [1, 2, 3, 4]);
     }
 
-    #[cfg(feature = "conn_raw_api")]
     #[test]
     fn portable_extension_insert_preserves_wire_format() {
         let mut buffer = vec![9, 10];

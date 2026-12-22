@@ -36,11 +36,8 @@
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::BTreeSet;
-use std::io::Write;
 use tantivy::{index::SegmentId, schema::Schema, Index, IndexMeta, IndexSettings};
 
-use super::directory::FileBytes;
-use crate::alloc::{DynAllocator, DynVec, TursoFromIterator, TursoVecInExt};
 use crate::sync::Arc;
 use crate::{LimboError, Result};
 
@@ -49,7 +46,7 @@ pub(super) const FTS_STORAGE_FORMAT_VERSION: u32 = 2;
 
 pub(super) const FTS2_CONTROL_PATH: &str = "fts2/control";
 pub(super) const FTS2_SEGMENT_PREFIX: &str = "fts2/seg/";
-const FTS2_CHUNK_PREFIX: &str = "fts2/chunk/";
+pub(super) const FTS2_CHUNK_PREFIX: &str = "fts2/chunk/";
 pub(super) const FTS2_TOMB_PREFIX: &str = "fts2/tomb/";
 
 /// Every row path starts with this; a stored row without it was written
@@ -62,7 +59,7 @@ const FTS2_SEGMENT_MAGIC: &[u8; 8] = b"TFTSSEG2";
 /// Delete opstamp used for every synthesized delete meta. Tantivy only uses
 /// it to name the `.del` file (`<uuid>.<opstamp>.del`); tombstone rows are
 /// the real delete state, so one constant value is enough.
-const FTS2_TOMBSTONE_DELETE_OPSTAMP: u64 = 1;
+pub(super) const FTS2_TOMBSTONE_DELETE_OPSTAMP: u64 = 1;
 
 /// The number the index gives a document when it first indexes it. A merge
 /// copies it with the document, so it names the same document in every
@@ -77,7 +74,7 @@ impl DocumentIdentity {
     }
 
     /// The identity `count` documents after this one in the same build.
-    pub(super) fn plus(self, count: u32) -> Self {
+    pub fn plus(self, count: u32) -> Self {
         Self(self.0.wrapping_add(u128::from(count)))
     }
 
@@ -142,7 +139,7 @@ fn take<const N: usize>(bytes: &[u8], offset: &mut usize) -> Result<[u8; N]> {
     Ok(value.try_into().expect("slice length checked"))
 }
 
-fn append_checksum(mut bytes: Vec<u8>) -> Vec<u8> {
+pub(super) fn append_checksum(mut bytes: Vec<u8>) -> Vec<u8> {
     let checksum = fts2_checksum(&bytes);
     bytes.extend_from_slice(&checksum.to_le_bytes());
     bytes
@@ -166,9 +163,9 @@ fn verify_checksum<'a>(bytes: &'a [u8], what: &str) -> Result<&'a [u8]> {
 /// never rewritten; its presence marks a registry-format store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FtsControl {
-    format_version: u32,
+    pub format_version: u32,
     /// Distinguishes drop/recreate lifetimes of the same index name.
-    pub(super) index_incarnation: u64,
+    pub index_incarnation: u64,
 }
 
 /// A decoded control row. It is either one this code can use, or one that
@@ -190,7 +187,7 @@ impl FtsControl {
         }
     }
 
-    pub(super) fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(8 + 4 + 8 + 8);
         bytes.extend_from_slice(FTS2_CONTROL_MAGIC);
         bytes.extend_from_slice(&self.format_version.to_le_bytes());
@@ -198,7 +195,7 @@ impl FtsControl {
         append_checksum(bytes)
     }
 
-    pub(super) fn decode(bytes: &[u8]) -> Result<ControlRecord> {
+    pub fn decode(bytes: &[u8]) -> Result<ControlRecord> {
         let payload = verify_checksum(bytes, "control")?;
         let mut offset = 0;
         if take::<8>(payload, &mut offset)? != *FTS2_CONTROL_MAGIC {
@@ -229,7 +226,7 @@ pub(super) struct SegmentFileEntry {
     /// Tantivy file name, e.g. `<uuid>.term`.
     pub name: String,
     pub size: u64,
-    pub(super) num_chunks: u32,
+    pub num_chunks: u32,
 }
 
 /// A segment's registry entry. Inserting this row *is* publishing the
@@ -237,13 +234,13 @@ pub(super) struct SegmentFileEntry {
 /// in the row path, not the blob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SegmentDescriptor {
-    pub(super) segment_id: SegmentId,
-    pub(super) max_doc: u32,
-    pub(super) files: Vec<SegmentFileEntry>,
+    pub segment_id: SegmentId,
+    pub max_doc: u32,
+    pub files: Vec<SegmentFileEntry>,
 }
 
 impl SegmentDescriptor {
-    pub(super) fn encode(&self) -> Result<Vec<u8>> {
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(FTS2_SEGMENT_MAGIC);
         bytes.extend_from_slice(&self.max_doc.to_le_bytes());
@@ -263,35 +260,7 @@ impl SegmentDescriptor {
         Ok(append_checksum(bytes))
     }
 
-    pub(super) fn decode(segment_id: SegmentId, bytes: &[u8]) -> Result<Self> {
-        let mut files = Vec::new();
-        let max_doc = Self::parse(bytes, |file_count, name, size, num_chunks| {
-            if files.is_empty() {
-                files.reserve_exact(file_count.min(64));
-            }
-            files.push(SegmentFileEntry {
-                name: name.to_string(),
-                size,
-                num_chunks,
-            });
-        })?;
-        Ok(Self {
-            segment_id,
-            max_doc,
-            files,
-        })
-    }
-
-    /// The document count of a registry row. It checks the row as
-    /// [Self::decode] does, but it makes no list of the files of the segment.
-    pub(super) fn decode_max_doc(bytes: &[u8]) -> Result<u32> {
-        Self::parse(bytes, |_, _, _, _| {})
-    }
-
-    /// Checks the checksum and the format of a registry row, and gives the
-    /// number of files and the name, size and chunk count of each file entry
-    /// to `file`. Returns the document count of the segment.
-    fn parse(bytes: &[u8], mut file: impl FnMut(usize, &str, u64, u32)) -> Result<u32> {
+    pub fn decode(segment_id: SegmentId, bytes: &[u8]) -> Result<Self> {
         let payload = verify_checksum(bytes, "segment descriptor")?;
         let mut offset = 0;
         if take::<8>(payload, &mut offset)? != *FTS2_SEGMENT_MAGIC {
@@ -301,6 +270,7 @@ impl SegmentDescriptor {
         }
         let max_doc = u32::from_le_bytes(take(payload, &mut offset)?);
         let file_count = u32::from_le_bytes(take(payload, &mut offset)?) as usize;
+        let mut files = Vec::with_capacity(file_count.min(64));
         for _ in 0..file_count {
             let name_len = u32::from_le_bytes(take(payload, &mut offset)?) as usize;
             let name_end = offset
@@ -311,7 +281,8 @@ impl SegmentDescriptor {
                 .ok_or_else(|| LimboError::Corrupt("truncated FTS segment file name".into()))?;
             offset = name_end;
             let name = std::str::from_utf8(name_bytes)
-                .map_err(|_| LimboError::Corrupt("FTS segment file name is not UTF-8".into()))?;
+                .map_err(|_| LimboError::Corrupt("FTS segment file name is not UTF-8".into()))?
+                .to_string();
             let size = u64::from_le_bytes(take(payload, &mut offset)?);
             let num_chunks = u32::from_le_bytes(take(payload, &mut offset)?);
             if num_chunks == 0 {
@@ -319,14 +290,22 @@ impl SegmentDescriptor {
                     "FTS segment file {name} has zero chunks"
                 )));
             }
-            file(file_count, name, size, num_chunks);
+            files.push(SegmentFileEntry {
+                name,
+                size,
+                num_chunks,
+            });
         }
         if offset != payload.len() {
             return Err(LimboError::Corrupt(
                 "FTS segment descriptor has trailing payload bytes".into(),
             ));
         }
-        Ok(max_doc)
+        Ok(Self {
+            segment_id,
+            max_doc,
+            files,
+        })
     }
 }
 
@@ -336,122 +315,51 @@ impl SegmentDescriptor {
 /// one. The code builds it once per segment load and caches it with the
 /// segment bytes, because a segment never changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum SegmentIdentities {
-    /// The identities of a segment from one build, which gives consecutive
-    /// identities to its documents: position `p` has the identity
-    /// `first.plus(p)`, for each of the `len` positions.
-    Consecutive { first: DocumentIdentity, len: u32 },
-    /// Any other identities, such as those of a merged segment.
-    Listed {
-        by_position: Vec<DocumentIdentity>,
-        /// Positions sorted by their identity, for binary search. Empty when
-        /// `by_position` is sorted, because a binary search of `by_position`
-        /// then gives the position.
-        positions_by_identity: Vec<u32>,
-    },
+pub(super) struct SegmentIdentities {
+    by_position: Vec<DocumentIdentity>,
+    /// Positions sorted by their identity, for binary search.
+    positions_by_identity: Vec<u32>,
 }
 
 impl SegmentIdentities {
-    /// The identities of the positions of `by_position`. Consecutive
-    /// identities keep only the first one.
     pub fn new(by_position: Vec<DocumentIdentity>) -> Self {
-        if let Some(&first) = by_position.first() {
-            let consecutive = by_position
-                .iter()
-                .zip(0u32..)
-                .all(|(identity, position)| *identity == first.plus(position));
-            if consecutive {
-                return Self::Consecutive {
-                    first,
-                    len: by_position.len() as u32,
-                };
-            }
-        }
-        Self::listed(by_position)
-    }
-
-    /// The identities of the positions of `by_position` as a list, for a
-    /// caller that knows that they are not consecutive.
-    pub(super) fn listed(by_position: Vec<DocumentIdentity>) -> Self {
-        let positions_by_identity = if by_position.is_sorted() {
-            Vec::new()
-        } else {
-            let mut positions: Vec<u32> = (0..by_position.len() as u32).collect();
-            positions.sort_unstable_by_key(|position| by_position[*position as usize]);
-            positions
-        };
-        Self::Listed {
+        let mut positions_by_identity: Vec<u32> = (0..by_position.len() as u32).collect();
+        positions_by_identity.sort_unstable_by_key(|position| by_position[*position as usize]);
+        Self {
             by_position,
             positions_by_identity,
         }
     }
 
-    /// The number of documents of the segment.
-    fn len(&self) -> u32 {
-        match self {
-            Self::Consecutive { len, .. } => *len,
-            Self::Listed { by_position, .. } => by_position.len() as u32,
-        }
+    pub fn resident_bytes(&self) -> usize {
+        self.by_position.len() * (size_of::<DocumentIdentity>() + size_of::<u32>())
     }
 
-    /// The size that the byte cache of the segments counts for the
-    /// identities, which is not the memory that they use: an identity and a
-    /// position for each document, also when the identities keep less. Thus
-    /// the cache keeps the same segments, and the cost estimate of an FTS
-    /// scan, which reads this count, does not change.
-    fn counted_bytes(&self) -> usize {
-        self.len() as usize * (size_of::<DocumentIdentity>() + size_of::<u32>())
+    pub fn identity_of(&self, position: u32) -> Option<DocumentIdentity> {
+        self.by_position.get(position as usize).copied()
     }
 
-    pub(super) fn identity_of(&self, position: u32) -> Option<DocumentIdentity> {
-        match self {
-            Self::Consecutive { first, len } => (position < *len).then(|| first.plus(position)),
-            Self::Listed { by_position, .. } => by_position.get(position as usize).copied(),
-        }
-    }
-
-    fn position_of(&self, identity: DocumentIdentity) -> Option<u32> {
-        match self {
-            Self::Consecutive { first, len } => {
-                // `plus` wraps, so the offset of an identity of the segment
-                // also wraps.
-                let offset = identity.raw().wrapping_sub(first.raw());
-                (offset < u128::from(*len)).then_some(offset as u32)
-            }
-            Self::Listed {
-                by_position,
-                positions_by_identity,
-            } if positions_by_identity.is_empty() => by_position
-                .binary_search(&identity)
-                .ok()
-                .map(|position| position as u32),
-            Self::Listed {
-                by_position,
-                positions_by_identity,
-            } => positions_by_identity
-                .binary_search_by_key(&identity, |position| by_position[*position as usize])
-                .ok()
-                .map(|index| positions_by_identity[index]),
-        }
+    pub fn position_of(&self, identity: DocumentIdentity) -> Option<u32> {
+        self.positions_by_identity
+            .binary_search_by_key(&identity, |position| self.by_position[*position as usize])
+            .ok()
+            .map(|index| self.positions_by_identity[index])
     }
 
     /// The positions of every document whose identity is in `tombstones`.
     /// Walks whichever side is smaller: the tombstone set or the segment.
-    pub(super) fn tombstoned_positions(
-        &self,
-        tombstones: &HashSet<DocumentIdentity>,
-    ) -> BTreeSet<u32> {
-        if tombstones.len() < self.len() as usize {
+    pub fn tombstoned_positions(&self, tombstones: &HashSet<DocumentIdentity>) -> BTreeSet<u32> {
+        if tombstones.len() < self.by_position.len() {
             tombstones
                 .iter()
                 .filter_map(|identity| self.position_of(*identity))
                 .collect()
         } else {
-            (0..self.len())
-                .filter(|position| {
-                    self.identity_of(*position)
-                        .is_some_and(|identity| tombstones.contains(&identity))
-                })
+            self.by_position
+                .iter()
+                .enumerate()
+                .filter(|(_, identity)| tombstones.contains(identity))
+                .map(|(position, _)| position as u32)
                 .collect()
         }
     }
@@ -463,15 +371,15 @@ impl SegmentIdentities {
 /// identity.
 #[derive(Debug)]
 pub(super) struct SegmentData {
-    pub(super) files: HashMap<String, FileBytes>,
-    pub(super) identities: SegmentIdentities,
-    pub(super) total_bytes: usize,
+    pub files: HashMap<String, Arc<[u8]>>,
+    pub identities: SegmentIdentities,
+    pub total_bytes: usize,
 }
 
 impl SegmentData {
-    pub fn new(files: HashMap<String, FileBytes>, identities: SegmentIdentities) -> Self {
+    pub fn new(files: HashMap<String, Arc<[u8]>>, identities: SegmentIdentities) -> Self {
         let total_bytes =
-            files.values().map(|data| data.capacity()).sum::<usize>() + identities.counted_bytes();
+            files.values().map(|data| data.len()).sum::<usize>() + identities.resident_bytes();
         Self {
             files,
             identities,
@@ -482,14 +390,9 @@ impl SegmentData {
 
 /// One segment as seen by a cursor's snapshot: immutable bytes plus the
 /// tombstoned doc ids visible at (or created by) this transaction.
-///
-/// It keeps the id and the document count of the descriptor of the segment,
-/// but not the list of its files: `data` holds the files, and each query opens
-/// a new cursor that would decode the list again.
 #[derive(Debug, Clone)]
 pub(super) struct LoadedSegment {
-    segment_id: SegmentId,
-    pub(super) max_doc: u32,
+    pub descriptor: SegmentDescriptor,
     pub data: Arc<SegmentData>,
     /// Doc ids whose postings are dead at this snapshot. Ordered so cache
     /// identity comparisons and bitset builds are deterministic.
@@ -498,46 +401,38 @@ pub(super) struct LoadedSegment {
 
 impl LoadedSegment {
     pub fn new(
-        segment_id: SegmentId,
-        max_doc: u32,
+        descriptor: SegmentDescriptor,
         data: Arc<SegmentData>,
         deleted: BTreeSet<u32>,
     ) -> Self {
         Self {
-            segment_id,
-            max_doc,
+            descriptor,
             data,
             deleted,
         }
     }
 
     pub fn id(&self) -> SegmentId {
-        self.segment_id
+        self.descriptor.segment_id
     }
 
-    /// The size of the files of the segment. The load of a segment checks
-    /// that each file has the size of the descriptor.
-    pub(super) fn file_bytes(&self) -> u64 {
-        self.data
-            .files
-            .values()
-            .map(|bytes| bytes.len() as u64)
-            .sum()
-    }
-
-    pub(super) fn live_docs(&self) -> u64 {
-        u64::from(self.max_doc).saturating_sub(self.deleted.len() as u64)
+    pub fn live_docs(&self) -> u64 {
+        u64::from(self.descriptor.max_doc).saturating_sub(self.deleted.len() as u64)
     }
 
     /// The identities of the documents that are deleted at this snapshot.
-    pub(super) fn tombstoned_identities(&self) -> impl Iterator<Item = DocumentIdentity> + '_ {
+    pub fn tombstoned_identities(&self) -> impl Iterator<Item = DocumentIdentity> + '_ {
         self.deleted
             .iter()
             .filter_map(|position| self.data.identities.identity_of(*position))
     }
 
-    pub(super) fn meta_spec(&self) -> SegmentMetaSpec {
-        SegmentMetaSpec::new(self.id(), self.max_doc, self.deleted.len() as u32)
+    pub fn meta_spec(&self) -> SegmentMetaSpec {
+        SegmentMetaSpec::new(
+            self.id(),
+            self.descriptor.max_doc,
+            self.deleted.len() as u32,
+        )
     }
 }
 
@@ -562,32 +457,26 @@ impl SegmentMetaSpec {
         self.segment_id
     }
 
-    fn max_doc(&self) -> u32 {
+    pub fn max_doc(&self) -> u32 {
         self.max_doc
     }
 
-    fn num_deleted(&self) -> u32 {
+    pub fn num_deleted(&self) -> u32 {
         self.num_deleted
     }
 
-    fn has_deleted_documents(&self) -> bool {
+    pub fn has_deleted_documents(&self) -> bool {
         self.num_deleted > 0
     }
 }
 
 /// Serialize an alive bitset in Tantivy's `.del` format:
 /// `[u32 max_value LE][ceil(max_value/64) x u64 words LE]`, bit set = alive.
-#[turso_macros::allocation_site(crate::alloc::FtsAllocationSite::SnapshotTombstone)]
-pub(super) fn alive_bitset_bytes(
-    max_doc: u32,
-    deleted: &BTreeSet<u32>,
-    allocator: &DynAllocator,
-) -> Result<DynVec<u8>> {
+pub(super) fn alive_bitset_bytes(max_doc: u32, deleted: &BTreeSet<u32>) -> Vec<u8> {
     let words = (max_doc as usize).div_ceil(64);
-    let mut bytes = DynVec::try_with_capacity_in(4 + words * 8, allocator.clone())?;
-    bytes.try_extend(max_doc.to_le_bytes())?;
-    let mut word_buf = DynVec::try_with_capacity_in(words, allocator.clone())?;
-    word_buf.try_extend(std::iter::repeat_n(u64::MAX, words))?;
+    let mut bytes = Vec::with_capacity(4 + words * 8);
+    bytes.extend_from_slice(&max_doc.to_le_bytes());
+    let mut word_buf = vec![u64::MAX; words];
     // Clear bits at or beyond max_doc in the last word so num_alive_docs is
     // exact; every earlier word is fully below max_doc.
     let tail_bits = max_doc % 64;
@@ -602,17 +491,19 @@ pub(super) fn alive_bitset_bytes(
         }
     }
     for word in word_buf {
-        bytes.try_extend(word.to_le_bytes())?;
+        bytes.extend_from_slice(&word.to_le_bytes());
     }
-    Ok(bytes)
+    bytes
 }
 
 #[cfg(test)]
-fn alive_bitset(max_doc: u32, deleted: &BTreeSet<u32>) -> tantivy::fastfield::AliveBitSet {
-    let bytes = alive_bitset_bytes(max_doc, deleted, &DynAllocator::default()).unwrap();
-    tantivy::fastfield::AliveBitSet::open(tantivy::directory::OwnedBytes::new(
-        bytes.into_iter().collect::<Vec<_>>(),
-    ))
+pub(super) fn alive_bitset(
+    max_doc: u32,
+    deleted: &BTreeSet<u32>,
+) -> tantivy::fastfield::AliveBitSet {
+    tantivy::fastfield::AliveBitSet::open(tantivy::directory::OwnedBytes::new(alive_bitset_bytes(
+        max_doc, deleted,
+    )))
 }
 
 /// Build the `meta.json` bytes for a snapshot's visible segment set.
@@ -629,13 +520,11 @@ fn alive_bitset(max_doc: u32, deleted: &BTreeSet<u32>) -> tantivy::fastfield::Al
 /// they were minted from). `IndexSettings` must be identical across every
 /// transaction or a mixed searcher could not read old segments; we pin the
 /// default everywhere.
-#[turso_macros::allocation_site(crate::alloc::FtsAllocationSite::SnapshotMetadata)]
 pub(super) fn synthesize_meta_json(
     scratch: &Index,
     schema: &Schema,
     segments: &[SegmentMetaSpec],
-    allocator: &DynAllocator,
-) -> Result<DynVec<u8>> {
+) -> Result<Vec<u8>> {
     let metas = segments
         .iter()
         .map(|segment| {
@@ -654,38 +543,8 @@ pub(super) fn synthesize_meta_json(
         opstamp: 0,
         payload: None,
     };
-    let mut bytes = FallibleBytesWriter(<DynVec<u8> as TursoVecInExt<u8, DynAllocator>>::new_in(
-        allocator.clone(),
-    ));
-    bytes.write_json(&meta, "FTS meta synthesis failed")?;
-    Ok(bytes.0)
-}
-
-struct FallibleBytesWriter(DynVec<u8>);
-
-impl FallibleBytesWriter {
-    fn write_json(&mut self, value: &impl serde::Serialize, context: &str) -> Result<()> {
-        serde_json::to_writer(&mut *self, value).map_err(|error| {
-            if error.io_error_kind() == Some(std::io::ErrorKind::OutOfMemory) {
-                LimboError::OutOfMemory
-            } else {
-                LimboError::InternalError(format!("{context}: {error}"))
-            }
-        })
-    }
-}
-
-impl Write for FallibleBytesWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .try_extend(buf.iter().copied())
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))?;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    serde_json::to_vec(&meta)
+        .map_err(|e| LimboError::InternalError(format!("FTS meta synthesis failed: {e}")))
 }
 
 /// The synthesized `.del` file name for a segment
@@ -707,18 +566,17 @@ pub(super) fn tombstone_del_file_name(segment_id: &SegmentId) -> String {
 /// bytes derived from tombstone rows) need it added.
 const FOOTER_MAGIC_NUMBER: u32 = 1337;
 
-#[turso_macros::allocation_site(crate::alloc::FtsAllocationSite::SnapshotTombstone)]
-pub(super) fn with_tantivy_footer(body: DynVec<u8>) -> Result<DynVec<u8>> {
+pub(super) fn with_tantivy_footer(mut body: Vec<u8>) -> Result<Vec<u8>> {
     let crc = crc32fast::hash(&body);
     let footer = serde_json::json!({ "version": tantivy::version(), "crc": crc });
-    let payload_start = body.len();
-    let mut bytes = FallibleBytesWriter(body);
-    bytes.write_json(&footer, "FTS footer synthesis failed")?;
-    let payload_len = u32::try_from(bytes.0.len() - payload_start)
+    let payload = serde_json::to_vec(&footer)
+        .map_err(|e| LimboError::InternalError(format!("FTS footer synthesis failed: {e}")))?;
+    let payload_len = u32::try_from(payload.len())
         .map_err(|_| LimboError::InternalError("FTS footer payload is too long".into()))?;
-    bytes.0.try_extend(payload_len.to_le_bytes())?;
-    bytes.0.try_extend(FOOTER_MAGIC_NUMBER.to_le_bytes())?;
-    Ok(bytes.0)
+    body.extend_from_slice(&payload);
+    body.extend_from_slice(&payload_len.to_le_bytes());
+    body.extend_from_slice(&FOOTER_MAGIC_NUMBER.to_le_bytes());
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -819,68 +677,7 @@ mod tests {
                 BTreeSet::from([0])
             );
         }
-        assert_eq!(identities.counted_bytes(), 40);
-    }
-
-    #[test]
-    fn consecutive_identities_keep_only_the_first_one() {
-        // A carry into the high 64 bits, and a wrap at the largest identity.
-        for first in [u128::from(u64::MAX) - 1, u128::MAX - 1] {
-            let first = DocumentIdentity::new(first);
-            let identities =
-                SegmentIdentities::new((0..4).map(|position| first.plus(position)).collect());
-            assert_eq!(identities, SegmentIdentities::Consecutive { first, len: 4 });
-            assert_eq!(identities.counted_bytes(), 80);
-            for position in 0..4 {
-                assert_eq!(identities.identity_of(position), Some(first.plus(position)));
-                assert_eq!(identities.position_of(first.plus(position)), Some(position));
-            }
-            assert_eq!(identities.identity_of(4), None);
-            assert_eq!(identities.position_of(first.plus(4)), None);
-            assert_eq!(identities.position_of(first.plus(u32::MAX)), None);
-            assert_eq!(identities.position_of(DocumentIdentity::new(7)), None);
-
-            let few = HashSet::from_iter([first.plus(1), first.plus(3), DocumentIdentity::new(7)]);
-            assert_eq!(
-                identities.tombstoned_positions(&few),
-                BTreeSet::from([1, 3])
-            );
-            let many = HashSet::from_iter((0..6).map(|position| first.plus(position)));
-            assert_eq!(
-                identities.tombstoned_positions(&many),
-                BTreeSet::from([0, 1, 2, 3])
-            );
-        }
-    }
-
-    #[test]
-    fn sorted_identities_map_both_ways_without_a_position_list() {
-        let identity = DocumentIdentity::new;
-        let identities = SegmentIdentities::new(vec![
-            identity(3),
-            identity(20),
-            identity(500),
-            identity(9_000),
-        ]);
-        assert!(matches!(
-            &identities,
-            SegmentIdentities::Listed { positions_by_identity, .. }
-                if positions_by_identity.is_empty()
-        ));
-        assert_eq!(identities.counted_bytes(), 80);
-        assert_eq!(identities.identity_of(2), Some(identity(500)));
-        assert_eq!(identities.identity_of(4), None);
-        assert_eq!(identities.position_of(identity(3)), Some(0));
-        assert_eq!(identities.position_of(identity(9_000)), Some(3));
-        assert_eq!(identities.position_of(identity(42)), None);
-
-        let few = HashSet::from_iter([identity(20), identity(42)]);
-        assert_eq!(identities.tombstoned_positions(&few), BTreeSet::from([1]));
-        let many = HashSet::from_iter([3, 20, 500, 9_000, 1, 2].map(identity));
-        assert_eq!(
-            identities.tombstoned_positions(&many),
-            BTreeSet::from([0, 1, 2, 3])
-        );
+        assert_eq!(identities.resident_bytes(), 40);
     }
 
     #[test]
@@ -907,27 +704,10 @@ mod tests {
             SegmentDescriptor::decode(segment_id, &bytes).unwrap(),
             descriptor
         );
-        assert_eq!(SegmentDescriptor::decode_max_doc(&bytes).unwrap(), 42);
 
         let mut corrupted = bytes;
         *corrupted.last_mut().unwrap() ^= 0x01;
         assert!(SegmentDescriptor::decode(segment_id, &corrupted).is_err());
-        assert!(SegmentDescriptor::decode_max_doc(&corrupted).is_err());
-
-        // A row with a file of zero chunks is refused by both readers.
-        let zero_chunks = SegmentDescriptor {
-            segment_id,
-            max_doc: 42,
-            files: vec![SegmentFileEntry {
-                name: format!("{}.term", segment_id.uuid_string()),
-                size: 0,
-                num_chunks: 0,
-            }],
-        }
-        .encode()
-        .unwrap();
-        assert!(SegmentDescriptor::decode(segment_id, &zero_chunks).is_err());
-        assert!(SegmentDescriptor::decode_max_doc(&zero_chunks).is_err());
     }
 
     #[test]

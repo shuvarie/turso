@@ -1,15 +1,9 @@
 use crate::ext::register_scalar_function;
-use crate::function::ReturnType;
 use turso_ext::{scalar, ExtensionApi, Value};
 
-pub(crate) fn register_extension(ext_api: &mut ExtensionApi) {
+pub fn register_extension(ext_api: &mut ExtensionApi) {
     unsafe {
-        register_scalar_function(
-            ext_api.ctx,
-            c"regexp".as_ptr(),
-            regexp,
-            Some(ReturnType::Boolean),
-        );
+        register_scalar_function(ext_api.ctx, c"regexp".as_ptr(), regexp);
     }
 }
 

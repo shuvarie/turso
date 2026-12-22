@@ -22,7 +22,7 @@ impl Subjournal {
         }
     }
 
-    pub(super) fn try_use(&self) -> Result<()> {
+    pub fn try_use(&self) -> Result<()> {
         let result = self
             .in_use
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst);
@@ -32,7 +32,7 @@ impl Subjournal {
         Ok(())
     }
 
-    pub(super) fn stop_use(&self) {
+    pub fn stop_use(&self) {
         let result = self
             .in_use
             .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst);
@@ -42,11 +42,11 @@ impl Subjournal {
         );
     }
 
-    pub(super) fn in_use(&self) -> bool {
+    pub fn in_use(&self) -> bool {
         self.in_use.load(Ordering::SeqCst)
     }
 
-    pub(super) fn write_page(
+    pub fn write_page(
         &self,
         offset: u64,
         page_size: usize,
@@ -61,11 +61,7 @@ impl Subjournal {
         self.file.pwrite(offset, buffer, c)
     }
 
-    pub(super) fn read_page_number(
-        &self,
-        offset: u64,
-        page_id_buffer: Arc<Buffer>,
-    ) -> Result<Completion> {
+    pub fn read_page_number(&self, offset: u64, page_id_buffer: Arc<Buffer>) -> Result<Completion> {
         turso_assert_eq!(
             page_id_buffer.len(),
             4,
@@ -95,7 +91,7 @@ impl Subjournal {
         Ok(c)
     }
 
-    pub(super) fn read_page(
+    pub fn read_page(
         &self,
         offset: u64,
         buffer: Arc<Buffer>,

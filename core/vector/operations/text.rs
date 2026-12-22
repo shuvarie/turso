@@ -1,11 +1,10 @@
-use super::convert::{bits_of_1bit, dense_to_1bit};
 use crate::{
     alloc::{TursoAllocExt, TursoTryWithCapacityExt, TursoVecExt},
     vector::vector_types::{Vector, VectorType},
     LimboError, Result, ValueBlob,
 };
 
-pub(in crate::vector) fn vector_to_text(vector: &Vector) -> String {
+pub fn vector_to_text(vector: &Vector) -> String {
     match vector.vector_type {
         VectorType::Float32Dense => format_text(vector.as_f32_slice().iter()),
         VectorType::Float64Dense => format_text(vector.as_f64_slice().iter()),
@@ -20,7 +19,17 @@ pub(in crate::vector) fn vector_to_text(vector: &Vector) -> String {
         }
         VectorType::Float1Bit => {
             // Each bit → +1 or -1
-            format_text(bits_of_1bit(vector).map(|bit| if bit { 1i8 } else { -1 }))
+            let data = vector.as_1bit_data();
+            let values: Vec<i8> = (0..vector.dims)
+                .map(|i| {
+                    if (data[i / 8] >> (i & 7)) & 1 == 1 {
+                        1
+                    } else {
+                        -1
+                    }
+                })
+                .collect();
+            format_text(values.iter())
         }
         VectorType::Float8 => {
             // Dequantize: f_i = alpha * q_i + shift
@@ -95,7 +104,14 @@ pub fn vector_from_text(vector_type: VectorType, text: &str) -> Result<Vector> {
 fn vector32_from_text<'a>(tokens: impl Iterator<Item = &'a str>) -> Result<Vector<'static>> {
     let mut data: ValueBlob = TursoAllocExt::new();
     for token in tokens {
-        let value = parse_f32(token)?;
+        let value = token
+            .parse::<f32>()
+            .map_err(|_| LimboError::ConversionError("Invalid vector value".to_string()))?;
+        if !value.is_finite() {
+            return Err(LimboError::ConversionError(
+                "Invalid vector value".to_string(),
+            ));
+        }
         data.try_reserve(4)?;
         data.extend_from_slice(&value.to_le_bytes());
     }
@@ -112,9 +128,12 @@ fn vector64_from_text<'a>(tokens: impl Iterator<Item = &'a str>) -> Result<Vecto
     for token in tokens {
         let value = token
             .parse::<f64>()
-            .ok()
-            .filter(|value| value.is_finite())
-            .ok_or_else(|| LimboError::ConversionError("Invalid vector value".to_string()))?;
+            .map_err(|_| LimboError::ConversionError("Invalid vector value".to_string()))?;
+        if !value.is_finite() {
+            return Err(LimboError::ConversionError(
+                "Invalid vector value".to_string(),
+            ));
+        }
         data.try_reserve(8)?;
         data.extend_from_slice(&value.to_le_bytes());
     }
@@ -131,7 +150,14 @@ fn vector32_sparse_from_text<'a>(tokens: impl Iterator<Item = &'a str>) -> Resul
     let mut values: ValueBlob = TursoAllocExt::new();
     let mut dims = 0u32;
     for token in tokens {
-        let value = parse_f32(token)?;
+        let value = token
+            .parse::<f32>()
+            .map_err(|_| LimboError::ConversionError("Invalid vector value".to_string()))?;
+        if !value.is_finite() {
+            return Err(LimboError::ConversionError(
+                "Invalid vector value".to_string(),
+            ));
+        }
 
         dims += 1;
         if value == 0.0 {
@@ -156,16 +182,38 @@ fn vector32_sparse_from_text<'a>(tokens: impl Iterator<Item = &'a str>) -> Resul
 fn vector_1bit_from_text<'a>(tokens: impl Iterator<Item = &'a str>) -> Result<Vector<'static>> {
     let mut floats: crate::alloc::Vec<f32> = TursoAllocExt::new();
     for token in tokens {
-        let value = parse_f32(token)?;
+        let value = token
+            .parse::<f32>()
+            .map_err(|_| LimboError::ConversionError("Invalid vector value".to_string()))?;
+        if !value.is_finite() {
+            return Err(LimboError::ConversionError(
+                "Invalid vector value".to_string(),
+            ));
+        }
         floats.try_push(value)?;
     }
-    dense_to_1bit(floats.len(), floats.iter().map(|&f| f > 0.0))
+    let dims = floats.len();
+    let byte_count = dims.div_ceil(8);
+    let mut bits = crate::alloc::try_vec![0u8; byte_count]?;
+    for (i, &f) in floats.iter().enumerate() {
+        if f > 0.0 {
+            bits[i / 8] |= 1 << (i & 7);
+        }
+    }
+    Ok(Vector::from_1bit(dims, bits))
 }
 
 fn vector_f8_from_text<'a>(tokens: impl Iterator<Item = &'a str>) -> Result<Vector<'static>> {
     let mut floats: crate::alloc::Vec<f32> = TursoAllocExt::new();
     for token in tokens {
-        let value = parse_f32(token)?;
+        let value = token
+            .parse::<f32>()
+            .map_err(|_| LimboError::ConversionError("Invalid vector value".to_string()))?;
+        if !value.is_finite() {
+            return Err(LimboError::ConversionError(
+                "Invalid vector value".to_string(),
+            ));
+        }
         floats.try_push(value)?;
     }
     let dims = floats.len();
@@ -184,14 +232,4 @@ fn vector_f8_from_text<'a>(tokens: impl Iterator<Item = &'a str>) -> Result<Vect
         quantized.push(q);
     }
     Ok(Vector::from_f8(dims, quantized, alpha, shift)?)
-}
-
-/// Parses one component of a vector in text representation. Only finite
-/// numbers are valid.
-fn parse_f32(token: &str) -> Result<f32> {
-    token
-        .parse::<f32>()
-        .ok()
-        .filter(|value| value.is_finite())
-        .ok_or_else(|| LimboError::ConversionError("Invalid vector value".to_string()))
 }

@@ -2,8 +2,8 @@ use crate::sync::Arc;
 
 use crate::{
     index_method::{
-        BackingSchema, IndexMethod, IndexMethodAttachment, IndexMethodConfiguration,
-        IndexMethodCursor, IndexMethodDefinition, BACKING_BTREE_INDEX_METHOD_NAME,
+        IndexMethod, IndexMethodAttachment, IndexMethodConfiguration, IndexMethodCursor,
+        IndexMethodDefinition, BACKING_BTREE_INDEX_METHOD_NAME,
     },
     LimboError, Result,
 };
@@ -13,10 +13,10 @@ use crate::{
 /// Under the hood, it's marked as 'treat_as_btree' which recognized by the tursodb core as a special index method
 /// which should be translated to ordinary btree but also do not explicitly managed by the core
 #[derive(Debug)]
-pub(crate) struct BackingBtreeIndexMethod;
+pub struct BackingBtreeIndexMethod;
 
 #[derive(Debug)]
-struct BackingBTreeIndexMethodAttachment {
+pub struct BackingBTreeIndexMethodAttachment {
     table_name: String,
     index_name: String,
 }
@@ -24,7 +24,6 @@ struct BackingBTreeIndexMethodAttachment {
 impl IndexMethod for BackingBtreeIndexMethod {
     fn attach(
         &self,
-        _dialect: &dyn crate::dialect::Dialect,
         configuration: &IndexMethodConfiguration,
     ) -> Result<Arc<dyn IndexMethodAttachment>> {
         Ok(Arc::new(BackingBTreeIndexMethodAttachment {
@@ -51,9 +50,5 @@ impl IndexMethodAttachment for BackingBTreeIndexMethodAttachment {
         Err(LimboError::InternalError(
             "init is not supported for backing_btree index method".to_string(),
         ))
-    }
-
-    fn backing_schema(&self) -> BackingSchema {
-        BackingSchema::default()
     }
 }

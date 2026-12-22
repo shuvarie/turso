@@ -8,9 +8,8 @@ use crate::vdbe::builder::ProgramBuilder;
 use crate::vdbe::insn::{to_u32, IdxInsertFlags, InsertFlags, Insn};
 use crate::vdbe::BranchOffset;
 use crate::Result;
-use compact_str::CompactString;
 
-pub(super) fn emit_values(
+pub fn emit_values(
     program: &mut ProgramBuilder,
     plan: &SelectPlan,
     t_ctx: &mut TranslateCtx,
@@ -35,8 +34,7 @@ pub(super) fn emit_values(
             });
             result_reg
         }
-        QueryDestination::RowValueSubqueryResult { .. }
-        | QueryDestination::ArraySubqueryResult { .. } => {
+        QueryDestination::RowValueSubqueryResult { .. } => {
             emit_toplevel_values(program, plan, t_ctx)?
         }
         QueryDestination::RowSet { .. } => {
@@ -154,13 +152,11 @@ fn emit_values_in_subquery(
         program.reg_result_cols_start = Some(reg);
         reg
     };
-    // Each value takes at least one instruction, and each row ends with a Yield.
-    program.reserve_insns(plan.values.len() * (row_len + 1));
     for value in &plan.values {
         for (i, v) in value.iter().enumerate() {
             translate_expr_no_constant_opt(
                 program,
-                Some(&plan.table_references),
+                None,
                 v,
                 start_reg + i,
                 &t_ctx.resolver,
@@ -222,8 +218,7 @@ fn emit_values_to_destination(
                 dest: *result_reg,
             });
         }
-        QueryDestination::RowValueSubqueryResult { .. }
-        | QueryDestination::ArraySubqueryResult { .. } => {
+        QueryDestination::RowValueSubqueryResult { .. } => {
             emit_result_row_and_limit(program, plan, start_reg, t_ctx.limit_ctx, Some(end_label))?;
         }
         QueryDestination::RowSet { .. } => {
@@ -316,10 +311,8 @@ fn emit_values_to_index(
             start_reg: to_u32(record_start),
             count: to_u32(record_count),
             dest_reg: to_u32(record_reg),
-            index_name: Some(index.name.as_str().into()),
-            affinity_str: affinity_str
-                .as_ref()
-                .map(|s| CompactString::from(s.as_str())),
+            index_name: Some(index.name.clone()),
+            affinity_str: affinity_str.as_ref().map(|s| (**s).clone()),
         });
         program.emit_insn(Insn::IdxInsert {
             cursor_id: *cursor_id,
@@ -350,7 +343,7 @@ fn emit_values_to_table(
         start_reg: to_u32(start_reg),
         count: to_u32(row_len),
         dest_reg: to_u32(record_reg),
-        index_name: Some(table.name.compact_key()),
+        index_name: Some(table.name.clone()),
         affinity_str: None,
     });
     program.emit_insn(Insn::NewRowid {
@@ -363,6 +356,6 @@ fn emit_values_to_table(
         key_reg: rowid_reg,
         record_reg,
         flag: InsertFlags::new().is_ephemeral_table_insert(),
-        table_name: table.name.compact_key(),
+        table_name: table.name.clone(),
     });
 }

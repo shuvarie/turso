@@ -31,7 +31,7 @@ use tantivy::index::SegmentId;
 #[derive(Debug, Clone)]
 pub(super) struct PendingRow {
     pub path: String,
-    pub(super) chunk_no: i64,
+    pub chunk_no: i64,
     pub bytes: Vec<u8>,
 }
 
@@ -68,13 +68,12 @@ pub(super) fn chunk_rows(path: &str, data: &[u8], chunk_size: usize) -> Vec<Pend
         .collect()
 }
 
-/// Extract `(path, chunk_no, bytes)` from the cursor's current record. The
-/// values borrow the record, so a caller copies only the values that it keeps.
-pub(super) fn row_fields(record: &ImmutableRecord) -> Result<(&str, i64, &[u8])> {
+/// Extract `(path, chunk_no, bytes)` from the cursor's current record.
+pub(super) fn row_fields(record: &ImmutableRecord) -> Result<(String, i64, Vec<u8>)> {
     let path = record
         .get_value_opt(0)
         .and_then(|value| match value {
-            crate::types::ValueRef::Text(text) => Some(text.value),
+            crate::types::ValueRef::Text(text) => Some(text.value.to_string()),
             _ => None,
         })
         .ok_or_else(|| LimboError::Corrupt("FTS row path is not text".into()))?;
@@ -88,7 +87,7 @@ pub(super) fn row_fields(record: &ImmutableRecord) -> Result<(&str, i64, &[u8])>
     let bytes = record
         .get_value_opt(2)
         .and_then(|value| match value {
-            crate::types::ValueRef::Blob(blob) => Some(blob),
+            crate::types::ValueRef::Blob(blob) => Some(blob.to_vec()),
             _ => None,
         })
         .ok_or_else(|| LimboError::Corrupt("FTS row payload is not a blob".into()))?;
@@ -275,7 +274,7 @@ impl RowDeleter {
     }
 
     #[cfg(test)]
-    pub(super) fn targets(&self) -> &[PathTarget] {
+    pub fn targets(&self) -> &[PathTarget] {
         &self.targets
     }
 
@@ -384,7 +383,7 @@ impl SegmentClaimer {
 
     /// The segments this transaction got, then the segments another merge
     /// holds. Call it after `step` returned `Done`.
-    pub(super) fn into_outcome(self) -> (Vec<SegmentId>, Vec<SegmentId>) {
+    pub fn into_outcome(self) -> (Vec<SegmentId>, Vec<SegmentId>) {
         (self.claimed, self.taken)
     }
 

@@ -1,20 +1,17 @@
-use crate::namespace::NamespaceId;
 use crate::sync::Arc;
 use crate::types::IOResultOr;
 use rustc_hash::FxHashMap as HashMap;
 
 use crate::alloc::TursoVecExt;
-use crate::schema::ident::{Ident, IdentRules, SqliteIdentRules};
 use crate::schema::Schema;
-use crate::statement::StatementOrigin;
 use crate::types::IOResult;
 use crate::util::normalize_ident;
 use crate::{Connection, Result, Statement, TransactionState, Value};
-pub(crate) const STATS_TABLE: &str = "sqlite_stat1";
+pub const STATS_TABLE: &str = "sqlite_stat1";
 const STATS_QUERY: &str = "SELECT tbl, idx, stat FROM sqlite_stat1";
 
 /// Statistics produced by ANALYZE for a single index.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct IndexStat {
     /// Estimated total number of rows in the table/index when the stat was collected.
     pub total_rows: Option<u64>,
@@ -36,7 +33,7 @@ pub struct IndexStat {
 }
 
 /// Statistics produced by ANALYZE for a single BTree table.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct TableStat {
     /// Estimated row count for the table (sqlite_stat1 entry with a NULL index name).
     pub row_count: Option<u64>,
@@ -45,85 +42,47 @@ pub struct TableStat {
 }
 
 impl TableStat {
-    /// The statistics of the index named `index_name`. The case of ASCII
-    /// letters in the name does not count, and the lookup does not copy the
-    /// name.
-    pub(crate) fn index_stat(&self, index_name: &Ident) -> Option<&IndexStat> {
-        self.index_stats
-            .get(index_name.rules().key(index_name.as_str()).as_ref())
-    }
-
     /// Get or create the per-index statistics bucket for the given index name.
-    fn index_stats_mut(&mut self, rules: &dyn IdentRules, index_name: &str) -> &mut IndexStat {
-        let index_name = normalize_ident(rules, index_name);
+    pub fn index_stats_mut(&mut self, index_name: &str) -> &mut IndexStat {
+        let index_name = normalize_ident(index_name);
         self.index_stats.entry(index_name).or_default()
     }
 }
 
 /// Container for ANALYZE statistics across the schema.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct AnalyzeStats {
-    rules: &'static dyn IdentRules,
-    /// Per-table statistics keyed by namespace and normalized table name.
-    pub tables: HashMap<(NamespaceId, String), TableStat>,
-}
-
-impl Default for AnalyzeStats {
-    fn default() -> Self {
-        Self::new(SqliteIdentRules::get())
-    }
-}
-
-impl PartialEq for AnalyzeStats {
-    fn eq(&self, other: &Self) -> bool {
-        self.tables == other.tables
-    }
+    /// Per-table statistics keyed by normalized table name.
+    pub tables: HashMap<String, TableStat>,
 }
 
 impl AnalyzeStats {
-    pub fn new(rules: &'static dyn IdentRules) -> Self {
-        Self {
-            rules,
-            tables: HashMap::default(),
-        }
-    }
-
     pub fn needs_refresh(&self) -> bool {
         self.tables.is_empty()
     }
     /// Get the statistics for a table, if present.
-    pub fn table_stats(&self, namespace: NamespaceId, table_name: &str) -> Option<&TableStat> {
-        // The lookup needs a normalized copy of the name. Skip it when there
-        // are no statistics.
-        if self.tables.is_empty() {
-            return None;
-        }
-        let table_name = normalize_ident(self.rules, table_name);
-        self.tables.get(&(namespace, table_name))
+    pub fn table_stats(&self, table_name: &str) -> Option<&TableStat> {
+        let table_name = normalize_ident(table_name);
+        self.tables.get(&table_name)
     }
 
     /// Get or create the statistics bucket for a table.
-    pub fn table_stats_mut(&mut self, namespace: NamespaceId, table_name: &str) -> &mut TableStat {
-        let table_name = normalize_ident(self.rules, table_name);
-        self.tables.entry((namespace, table_name)).or_default()
+    pub fn table_stats_mut(&mut self, table_name: &str) -> &mut TableStat {
+        let table_name = normalize_ident(table_name);
+        self.tables.entry(table_name).or_default()
     }
 
     /// Remove all statistics for a table.
-    pub(crate) fn remove_table(&mut self, namespace: NamespaceId, table_name: &str) {
-        let table_name = normalize_ident(self.rules, table_name);
-        self.tables.remove(&(namespace, table_name));
+    pub fn remove_table(&mut self, table_name: &str) {
+        let table_name = normalize_ident(table_name);
+        self.tables.remove(&table_name);
     }
 
     /// Remove statistics for a specific index on a table.
-    pub(crate) fn remove_index(
-        &mut self,
-        namespace: NamespaceId,
-        table_name: &str,
-        index_name: &str,
-    ) {
-        let table_name = normalize_ident(self.rules, table_name);
-        let index_name = normalize_ident(self.rules, index_name);
-        if let Some(table_stats) = self.tables.get_mut(&(namespace, table_name)) {
+    pub fn remove_index(&mut self, table_name: &str, index_name: &str) {
+        let table_name = normalize_ident(table_name);
+        let index_name = normalize_ident(index_name);
+        if let Some(table_stats) = self.tables.get_mut(&table_name) {
             table_stats.index_stats.remove(&index_name);
         }
     }
@@ -138,7 +97,7 @@ impl AnalyzeStats {
 /// cooperatively on one thread must drive the non-blocking variant itself,
 /// because an explicit yield is a request to run *other* connections, which
 /// `io.step()` never does; see `Database::connect_async`.
-pub(crate) fn refresh_analyze_stats(conn: &Arc<Connection>) {
+pub fn refresh_analyze_stats(conn: &Arc<Connection>) {
     let io = conn.db.io.clone();
     let mut state = RefreshAnalyzeStatsState::default();
     loop {
@@ -167,7 +126,7 @@ pub(crate) fn refresh_analyze_stats(conn: &Arc<Connection>) {
 /// Carries the in-progress `sqlite_stat1` scan across IO yields for
 /// [`refresh_analyze_stats_nonblock`].
 #[derive(Default)]
-pub(crate) enum RefreshAnalyzeStatsState {
+pub enum RefreshAnalyzeStatsState {
     #[default]
     Start,
     Running {
@@ -181,28 +140,9 @@ pub(crate) enum RefreshAnalyzeStatsState {
 /// the connection's in-memory ANALYZE stats from `sqlite_stat1`, yielding IO
 /// via the supplied state instead of pumping it. Errors are swallowed (matches
 /// the blocking variant's best-effort contract).
-pub(crate) fn refresh_analyze_stats_nonblock(
+pub fn refresh_analyze_stats_nonblock(
     conn: &Arc<Connection>,
     st: &mut RefreshAnalyzeStatsState,
-) -> IOResultOr<()> {
-    refresh_analyze_stats_nonblock_inner(conn, st, true)
-}
-
-/// Like [`refresh_analyze_stats_nonblock`], but updates only `conn.schema` and
-/// leaves `conn.db.schema` untouched. Used by schema reparse so callers that
-/// keep the reparsed schema private (such as `force_reparse_schema_without_publish`
-/// or a read-snapshot reparse) do not mutate or clone the shared schema.
-pub(crate) fn refresh_analyze_stats_connection_only_nonblock(
-    conn: &Arc<Connection>,
-    st: &mut RefreshAnalyzeStatsState,
-) -> IOResultOr<()> {
-    refresh_analyze_stats_nonblock_inner(conn, st, false)
-}
-
-fn refresh_analyze_stats_nonblock_inner(
-    conn: &Arc<Connection>,
-    st: &mut RefreshAnalyzeStatsState,
-    publish_to_shared: bool,
 ) -> IOResultOr<()> {
     loop {
         match st {
@@ -214,27 +154,16 @@ fn refresh_analyze_stats_nonblock_inner(
                     return Ok(IOResult::Done(()));
                 }
                 let schema_snapshot = { conn.schema.read().clone() };
-                if schema_snapshot
-                    .get_btree_table(NamespaceId::ROOT, STATS_TABLE)
-                    .is_none()
-                {
+                if schema_snapshot.get_btree_table(STATS_TABLE).is_none() {
                     return Ok(IOResult::Done(()));
                 }
                 let mv_tx = conn.get_mv_tx();
-                let mut stmt = match conn
-                    .prepare_with_origin(STATS_QUERY, StatementOrigin::EngineMetadataRead)
-                {
-                    Ok(stmt) => stmt,
-                    Err(e) => {
-                        tracing::warn!("Failed to prepare analyze stats query: {e}");
-                        return Ok(IOResult::Done(()));
-                    }
-                };
+                let mut stmt = conn.prepare(STATS_QUERY)?;
                 stmt.set_mv_tx(mv_tx);
                 *st = RefreshAnalyzeStatsState::Running {
                     stmt: Box::new(stmt),
                     schema_snapshot,
-                    stats: AnalyzeStats::new(conn.ident_rules()),
+                    stats: AnalyzeStats::default(),
                 };
             }
             RefreshAnalyzeStatsState::Running {
@@ -247,21 +176,10 @@ fn refresh_analyze_stats_nonblock_inner(
                     Ok(IOResult::IO(io)) => return Ok(IOResult::IO(io)),
                     Ok(IOResult::Done(())) => {
                         let stats = std::mem::take(stats);
-                        // Drop the statement and `schema_snapshot` before
-                        // installing so a solely-owned connection schema (for
-                        // example during `reparse_schema`) can be updated in
-                        // place without cloning.
-                        *st = RefreshAnalyzeStatsState::Start;
-                        let install = if publish_to_shared {
-                            install_analyze_stats(conn, stats)
-                        } else {
-                            conn.with_schema_mut(|schema| {
-                                schema.analyze_stats = stats;
-                            })
-                        };
-                        if let Err(e) = install {
+                        if let Err(e) = install_analyze_stats(conn, stats) {
                             tracing::warn!("Failed to refresh analyze stats: {e}");
                         }
+                        *st = RefreshAnalyzeStatsState::Start;
                         return Ok(IOResult::Done(()));
                     }
                     Err(e) => {
@@ -275,9 +193,8 @@ fn refresh_analyze_stats_nonblock_inner(
     }
 }
 
-/// Store freshly gathered stats in the connection's schema and, when the
-/// connection already shares the database schema object, in the shared
-/// schema too.
+/// Store freshly gathered stats in the connection's schema and, when the shared
+/// database schema is the same schema version, in the shared schema too.
 ///
 /// In MVCC mode the commit that wrote `sqlite_stat1` publishes the connection's
 /// schema to the shared schema before the stats are gathered. If only the
@@ -285,56 +202,15 @@ fn refresh_analyze_stats_nonblock_inner(
 /// same version, and the next statement would adopt the shared copy and lose
 /// the new stats.
 ///
-/// When the connection shares the database schema object, the stats go into
-/// the shared schema first and the connection is then pointed at the shared
-/// schema, instead of deep-cloning the whole schema into the connection just
-/// to set the stats. In that case the shared schema is only cloned when the
-/// new stats actually differ from the ones it already has, so a connection
-/// opened after ANALYZE normally pays nothing.
-///
-/// Same schema version is not enough to point a connection at the shared
-/// schema: a reparse or a sync checkpoint can install a private schema at an
-/// unchanged version (see `force_reparse_schema_without_publish`), and
-/// pointing such a connection at the shared schema would discard it. A
-/// connection whose schema is a private copy keeps the old per-connection
-/// install below.
-///
-/// The connection schema lock and the shared schema lock are never held at
-/// the same time. The connection is only pointed at the shared schema while
-/// it still holds the same schema object compared against; if its schema
-/// changed in the meantime, the stats are installed in the connection's own
-/// copy instead.
-///
-/// No prepare-generation bump is needed here: the schema the connection ends
-/// up with differs from its old one only in stats, which the old
-/// per-connection install also left unbumped.
+/// The connection schema lock is released before the shared schema lock is
+/// taken: other code paths lock them in the opposite order.
 fn install_analyze_stats(conn: &Arc<Connection>, stats: AnalyzeStats) -> Result<()> {
-    let connection_schema = conn.schema.read().clone();
-    let mut shared = conn.db.schema.lock();
-    if Arc::ptr_eq(&connection_schema, &shared) {
-        if shared.analyze_stats != stats {
-            Schema::try_make_mut(&mut shared)?.analyze_stats = stats.clone();
-        }
-        let shared_schema = shared.clone();
-        drop(shared);
-        let mut current = conn.schema.write();
-        if Arc::ptr_eq(&*current, &connection_schema) {
-            *current = shared_schema;
-        } else {
-            Schema::try_make_mut(&mut current)?.analyze_stats = stats;
-        }
-        return Ok(());
-    }
-    // The snapshot is not used below; drop it so the per-connection install
-    // can still mutate a solely-owned schema in place instead of cloning it.
-    drop(connection_schema);
-    drop(shared);
     let schema_version = conn.with_schema_mut(|schema| {
         schema.analyze_stats = stats.clone();
         schema.schema_version
     })?;
     let mut shared = conn.db.schema.lock();
-    if shared.schema_version == schema_version && shared.analyze_stats != stats {
+    if shared.schema_version == schema_version {
         Schema::try_make_mut(&mut shared)?.analyze_stats = stats;
     }
     Ok(())
@@ -360,50 +236,53 @@ fn load_sqlite_stat1_row(
     schema: &Schema,
     stats: &mut AnalyzeStats,
 ) -> Result<()> {
-    // Match SQLite's analysisLoader (sqlite3_exec / sqlite3_column_text):
-    // skip rows with NULL tbl or stat and coerce non-NULL values to text
-    // instead of failing the whole scan on a type mismatch.
-    let Some(tbl_text) = row.get::<&Value>(0)?.cast_text_ref() else {
-        return Ok(());
+    let table_name = row.get::<&str>(0)?;
+    let idx_value = row.get::<&Value>(1)?;
+    let stat_value = row.get::<&Value>(2)?;
+
+    let idx_name = match idx_value {
+        Value::Null => None,
+        Value::Text(s) => Some(s.as_str()),
+        _ => None,
     };
-    let (namespace, table_name) = schema.demangle_name(&tbl_text);
-    let idx_name = row.get::<&Value>(1)?.cast_text_ref();
-    let Some(stat) = row.get::<&Value>(2)?.cast_text_ref() else {
-        return Ok(());
+    let stat = match stat_value {
+        Value::Text(s) => s.as_str(),
+        _ => return Ok(()),
     };
 
     // Skip if table is not a regular B-tree.
-    if schema.get_btree_table(namespace, table_name).is_none() {
+    if schema.get_btree_table(table_name).is_none() {
         return Ok(());
     }
-    let Some(numbers) = parse_stat_numbers(&stat) else {
+    let Some(numbers) = parse_stat_numbers(stat) else {
         return Ok(());
     };
     if numbers.is_empty() {
         return Ok(());
     }
-    // Match SQLite's analysisLoader: if idx is NULL or does not name an index
-    // on this table, record the first number as the table's row count.
-    let idx_name = idx_name.filter(|name| schema.get_index(namespace, table_name, name).is_some());
-    let Some(idx_name) = idx_name else {
+    if idx_name.is_none() {
         if let Some(total_rows) = numbers.first().copied() {
-            stats.table_stats_mut(namespace, table_name).row_count = Some(total_rows);
+            stats.table_stats_mut(table_name).row_count = Some(total_rows);
         }
         return Ok(());
-    };
+    }
+
+    // Index-level entry: only keep if the index exists on this table.
+    let idx_name = normalize_ident(idx_name.unwrap());
+    if schema.get_index(table_name, &idx_name).is_none() {
+        return Ok(());
+    }
 
     let total_rows = numbers.first().copied();
     {
-        let idx_stats = stats
-            .table_stats_mut(namespace, table_name)
-            .index_stats_mut(schema.ident_rules(), &idx_name);
+        let idx_stats = stats.table_stats_mut(table_name).index_stats_mut(&idx_name);
         idx_stats.total_rows = total_rows;
         idx_stats.avg_rows_per_distinct_prefix = numbers.iter().skip(1).copied().collect();
     }
 
     // If we didn't see a table-level row yet, seed row_count from index stats.
     if let Some(total_rows) = total_rows {
-        let table_stats = stats.table_stats_mut(namespace, table_name);
+        let table_stats = stats.table_stats_mut(table_name);
         if table_stats.row_count.is_none() {
             table_stats.row_count = Some(total_rows);
         }
@@ -421,12 +300,12 @@ fn parse_stat_numbers(stat: &str) -> Option<Vec<u64>> {
 #[derive(Debug, Clone)]
 pub struct StatAccum {
     /// Number of columns in the index (not including rowid)
-    n_col: usize,
+    pub n_col: usize,
     /// Total number of rows seen
-    n_row: u64,
+    pub n_row: u64,
     /// Distinct counts for each column prefix.
     /// distinct[i] = number of distinct values for columns 0..=i
-    distinct: Vec<u64>,
+    pub distinct: Vec<u64>,
 }
 
 impl StatAccum {
@@ -456,7 +335,7 @@ impl StatAccum {
 
     /// Get the stat1 string: "total avg1 avg2 ..."
     /// where avgN = ceil(total / distinctN)
-    pub(crate) fn get_stat1(&self) -> String {
+    pub fn get_stat1(&self) -> String {
         if self.n_row == 0 {
             return String::new();
         }
@@ -474,7 +353,7 @@ impl StatAccum {
     }
 
     /// Serialize to bytes for storage in a blob register.
-    pub(crate) fn to_bytes(&self) -> crate::ValueBlob {
+    pub fn to_bytes(&self) -> crate::ValueBlob {
         let mut bytes =
             <crate::ValueBlob as TursoVecExt<u8>>::with_capacity(8 + 8 + 8 * self.n_col);
         bytes.extend_from_slice(&(self.n_col as u64).to_le_bytes());
@@ -486,7 +365,7 @@ impl StatAccum {
     }
 
     /// Deserialize from bytes.
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 16 {
             return None;
         }

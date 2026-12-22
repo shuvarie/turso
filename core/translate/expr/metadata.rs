@@ -2,35 +2,19 @@ use super::*;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ConditionMetadata {
-    pub(crate) jump_if_condition_is_true: bool,
-    pub(crate) jump_target_when_true: BranchOffset,
-    pub(crate) jump_target_when_false: BranchOffset,
-    pub(crate) jump_target_when_null: BranchOffset,
+    pub jump_if_condition_is_true: bool,
+    pub jump_target_when_true: BranchOffset,
+    pub jump_target_when_false: BranchOffset,
+    pub jump_target_when_null: BranchOffset,
 }
 
-impl ConditionMetadata {
-    /// Whether a NULL result takes the jump of the condition. It does when the
-    /// NULL target is the jump target, as with SQLite's SQLITE_JUMPIFNULL.
-    /// Otherwise a NULL result goes to the next instruction.
-    pub(super) fn null_jumps(&self) -> bool {
-        let jump_target = if self.jump_if_condition_is_true {
-            self.jump_target_when_true
-        } else {
-            self.jump_target_when_false
-        };
-        self.jump_target_when_null == jump_target
-    }
-}
-
-#[inline(never)]
 pub(super) fn translate_between_expr(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
-    between_expr: &ast::Expr,
+    mut between_expr: ast::Expr,
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    let mut between_expr = between_expr.clone();
     let ast::Expr::Between {
         ref mut lhs,
         not,
@@ -41,16 +25,18 @@ pub(super) fn translate_between_expr(
         unreachable!("translate_between_expr expects Expr::Between");
     };
 
-    let lhs_len = expr_vector_size(lhs)?;
-    let lhs_reg = program.alloc_registers(lhs_len);
-    translate_row_value(program, referenced_tables, lhs, lhs_len, lhs_reg, resolver)?;
+    let lhs_reg = program.alloc_register();
+    translate_expr(program, referenced_tables, &*lhs, lhs_reg, resolver)?;
 
     let mut between_resolver = resolver.fork_with_expr_cache();
     between_resolver.enable_expr_to_reg_cache();
-    for idx in 0..lhs_len {
-        let component = row_value_component_expr(lhs, idx)?.into_owned();
-        between_resolver.cache_expr_reg(std::borrow::Cow::Owned(component), lhs_reg + idx);
-    }
+    #[allow(clippy::or_fun_call)]
+    between_resolver.cache_scalar_expr_reg(
+        std::borrow::Cow::Owned(*lhs.to_owned()),
+        lhs_reg,
+        false,
+        referenced_tables.unwrap_or(&TableReferences::default()),
+    )?;
 
     let (lower_expr, upper_expr, combine_op) = build_between_terms(
         std::mem::take(lhs),
@@ -92,7 +78,7 @@ pub(super) fn translate_between_expr(
     Ok(target_register)
 }
 
-fn build_between_terms(
+pub(super) fn build_between_terms(
     lhs: ast::Expr,
     not: bool,
     start: ast::Expr,
@@ -126,14 +112,32 @@ pub(super) fn emit_cond_jump(
         program.emit_insn(Insn::If {
             reg,
             target_pc: cond_meta.jump_target_when_true,
-            jump_if_null: cond_meta.null_jumps(),
+            jump_if_null: false,
         });
     } else {
         program.emit_insn(Insn::IfNot {
             reg,
             target_pc: cond_meta.jump_target_when_false,
-            jump_if_null: cond_meta.null_jumps(),
+            jump_if_null: true,
         });
+    }
+}
+
+pub(super) fn assert_register_range_allocated(
+    program: &mut ProgramBuilder,
+    start_register: usize,
+    count: usize,
+) -> Result<()> {
+    // Invariant: callers must have pre-allocated [start_register, start_register + count)
+    // before asking expression translation to write a vector into that range.
+    let required_next = start_register + count;
+    let next_free = program.peek_next_register();
+    if required_next <= next_free {
+        Ok(())
+    } else {
+        crate::bail_parse_error!(
+            "insufficient registers allocated for expression vector write (start={start_register}, count={count}, next_free={next_free})"
+        )
     }
 }
 
@@ -199,6 +203,27 @@ macro_rules! expect_arguments_max {
     }};
 }
 
+/// Translate a function that is desugared into a dedicated variadic-argument instruction.
+/// Evaluates all args into consecutive registers, then emits the instruction.
+/// The instruction must have fields `start_reg`, `count`, and `dest`.
+///
+/// Used by: Array (MakeArray), struct_pack (also MakeArray).
+macro_rules! translate_variadic_insn {
+    ($program:expr, $referenced_tables:expr, $resolver:expr, $args:expr, $dest:expr,
+     $Insn:ident) => {{
+        let start_reg = $program.alloc_registers($args.len());
+        for (i, arg) in $args.iter().enumerate() {
+            translate_expr($program, $referenced_tables, arg, start_reg + i, $resolver)?;
+        }
+        $program.emit_insn(Insn::$Insn {
+            start_reg,
+            count: $args.len(),
+            dest: $dest,
+        });
+        Ok($dest)
+    }};
+}
+
 /// Translate a function that is desugared into a dedicated fixed-argument instruction.
 /// Evaluates each arg into its own register, then emits the instruction using a
 /// caller-provided expression that can reference the allocated registers by index.
@@ -231,10 +256,6 @@ macro_rules! translate_fixed_insn {
 /// - SELECT a/b FROM t with INDEX ON t(a/b) (avoid computing a/b for every row)
 /// - ORDER BY a+b when the index already stores a+b (preserves ordering)
 ///
-/// If an outer join can set the index cursor to a null row, the original
-/// expression is computed for that row instead, as in SQLite: an expression
-/// over NULL inputs does not always produce NULL.
-///
 /// We mut do this check early in translate_expr so downstream translation does
 /// not build redundant bytecode.
 pub(super) fn try_emit_expression_index_value(
@@ -242,65 +263,36 @@ pub(super) fn try_emit_expression_index_value(
     referenced_tables: Option<&TableReferences>,
     expr: &ast::Expr,
     target_register: usize,
-    resolver: &Resolver,
 ) -> Result<bool> {
     let Some(referenced_tables) = referenced_tables else {
         return Ok(false);
     };
-    let Some((table, index, expression_position)) =
-        selected_expression_index(expr, referenced_tables)
-    else {
+    let Some((table_id, _)) = single_table_column_usage(expr) else {
         return Ok(false);
     };
-    // A table cursor override identifies a row from a separate table read, which
-    // the index cursor is not positioned on, so compute the expression from that row.
-    if program.has_table_cursor_override(table.internal_id) {
+    let Some(table_reference) = referenced_tables.find_joined_table_by_internal_id(table_id) else {
         return Ok(false);
-    }
-    if !table
+    };
+    let Some(index) = table_reference.op.index() else {
+        return Ok(false);
+    };
+    let normalized = normalize_expr_for_index_matching(expr, table_reference, referenced_tables);
+    if !table_reference
         .expression_index_usages
         .iter()
-        .any(|usage| exprs_are_equivalent(&usage.expr, expr))
+        .any(|usage| exprs_are_equivalent(&usage.normalized_expr, &normalized))
     {
         return Ok(false);
     }
-    let Some(index_cursor) =
-        program.resolve_cursor_id_safe(&CursorKey::index(table.internal_id, index.clone()))
+    let Some(expr_pos) = index.expression_to_index_pos(&normalized) else {
+        return Ok(false);
+    };
+    let Some(cursor_id) =
+        program.resolve_cursor_id_safe(&CursorKey::index(table_id, index.clone()))
     else {
         return Ok(false);
     };
-    if !referenced_tables.index_cursor_may_be_null_row(table.internal_id) {
-        program.emit_column_or_rowid(index_cursor, expression_position, target_register);
-        return Ok(true);
-    }
-
-    let compute_expression = program.allocate_label();
-    let expression_done = program.allocate_label();
-    program.emit_insn(Insn::IfNullRow {
-        cursor_id: index_cursor,
-        target_pc: compute_expression,
-        dest: target_register,
-    });
-    program.emit_column_or_rowid(index_cursor, expression_position, target_register);
-    program.emit_insn(Insn::Goto {
-        target_pc: expression_done,
-    });
-
-    program.preassign_label_to_next_insn(compute_expression);
-    let skipped_index_values = program.flags.skip_expression_index_values();
-    program.flags.set_skip_expression_index_values(true);
-    let result = translate_expr(
-        program,
-        Some(referenced_tables),
-        expr,
-        target_register,
-        resolver,
-    );
-    program
-        .flags
-        .set_skip_expression_index_values(skipped_index_values);
-    result?;
-    program.preassign_label_to_next_insn(expression_done);
+    program.emit_column_or_rowid(cursor_id, expr_pos, target_register);
     Ok(true)
 }
 

@@ -1,153 +1,108 @@
 use super::*;
-use crate::function::{AccumulatorFunc, AggFunc};
-use crate::types::StrictType;
-use crate::vdbe::insn::{AggStepData, ArrayEncodeData, ArrayEncodeTarget};
-use compact_str::CompactString;
+use crate::vdbe::insn::ArrayEncodeData;
 
-/// Asserts that the statement has no typer. This array code is for SQLite, which reaches it with
-/// `CAST(x AS T[])` and `ADD COLUMN a T[]`. Typed dialects have their own array operations.
-pub(crate) fn assert_engine_arrays(resolver: &Resolver) {
-    resolver
-        .typing
-        .assert_no_typer("a typed statement reached the engine's array code");
-}
+/// Maximum number of array elements supported in the per-element transform loop.
+/// Limited by the fixed register block allocated at compile time.
+const MAX_ARRAY_LOOP_ELEMENTS: usize = 1024;
 
-/// What an array leaf loop accepts in place of an array blob.
-#[derive(Clone, Copy)]
-pub(crate) enum ArrayInput<'a> {
-    /// Only array blobs, such as an array read from a column.
-    Blob,
-    /// Text such as `'{1,2}'`, parsed into an array. Any other value is an
-    /// error that names `target`.
-    Text(&'a ArrayEncodeTarget),
-    /// Text parsed into an array when it is one. Any other value is left as it
-    /// is, so that an index key such as `'x'` matches no row, as in a scan.
-    TextIfArray,
-}
-
-/// Runs `transform_leaf` on the register holding each leaf element of the
-/// array in `reg`: each element of an array of one dimension, and each element
-/// of each inner array of an array of more. The array keeps its dimensions.
-/// The results are collected with array_agg's accumulator, which builds the new
-/// array once at the end. Each ArrayLeaf reads the array from its start, so the
-/// loop takes O(N^2) time. First the array is read as `input` says. A NULL array stays NULL, and an empty array
-/// stays empty.
-pub(crate) fn emit_array_leaf_loop(
+/// Emit a per-element transform loop on an array blob in `reg`.
+/// Extracts each element, applies `transform_expr` via emit_type_expr,
+/// stores results into contiguous registers, then rebuilds the blob with
+/// MakeArrayDynamic. O(N) instead of O(N²) ArraySetElement per iteration.
+pub(super) fn emit_array_element_loop(
     program: &mut ProgramBuilder,
     reg: usize,
-    input: ArrayInput,
-    transform_leaf: impl FnOnce(&mut ProgramBuilder, usize) -> Result<()>,
+    transform_expr: &ast::Expr,
+    col: &Column,
+    type_def: &TypeDef,
+    resolver: &Resolver,
 ) -> Result<()> {
-    let parse = |program: &mut ProgramBuilder, target: ArrayEncodeTarget| {
-        program.emit_insn(Insn::ArrayEncode {
-            data: Box::new(ArrayEncodeData {
-                reg,
-                element_type: "ANY".into(),
-                element_kind: StrictType::Any,
-                target,
-            }),
-        });
-    };
-    let not_an_array_label = match input {
-        ArrayInput::Blob => None,
-        ArrayInput::Text(target) => {
-            parse(program, target.clone());
-            None
-        }
-        ArrayInput::TextIfArray => {
-            // array_length is NULL for a value that is not an array.
-            let length_reg = program.alloc_register();
-            program.emit_insn(Insn::ArrayLength {
-                reg,
-                dest: length_reg,
-            });
-            let label = program.allocate_label();
-            program.emit_insn(Insn::IsNull {
-                reg: length_reg,
-                target_pc: label,
-            });
-            parse(program, ArrayEncodeTarget::IndexKey);
-            Some(label)
-        }
-    };
-
-    let done_label = program.allocate_label();
-    program.emit_insn(Insn::IsNull {
-        reg,
-        target_pc: done_label,
-    });
-    let reg_count = program.alloc_register();
+    let reg_len = program.alloc_register();
     let reg_idx = program.alloc_register();
-    let reg_leaf = program.alloc_register();
-    let reg_acc = program.alloc_register();
+    let reg_elem = program.alloc_register();
+    // Reserve a contiguous block for transformed elements.
+    // At runtime, we only use registers[elem_base..elem_base+len].
+    let elem_base = program.alloc_registers(MAX_ARRAY_LOOP_ELEMENTS);
 
-    program.emit_insn(Insn::ArrayLeafCount {
-        reg,
-        dest: reg_count,
+    program.emit_insn(Insn::ArrayLength { reg, dest: reg_len });
+
+    // Guard: halt if the array exceeds the register block size.
+    let max_reg = program.alloc_register();
+    program.emit_insn(Insn::Integer {
+        value: MAX_ARRAY_LOOP_ELEMENTS as i64,
+        dest: max_reg,
     });
-    // ArrayLeafCount is NULL for a value that is not an array. An array column
-    // and each level of an array of arrays hold only arrays and NULLs, so
-    // this is a damaged value; stop instead of looping with no end.
-    let is_array_label = program.allocate_label();
-    program.emit_insn(Insn::NotNull {
-        reg: reg_count,
-        target_pc: is_array_label,
+    let ok_label = program.allocate_label();
+    program.emit_insn(Insn::Le {
+        lhs: reg_len,
+        rhs: max_reg,
+        target_pc: ok_label,
+        flags: CmpInsFlags::default(),
+        collation: None,
     });
     program.emit_insn(Insn::Halt {
-        constraint_info: None,
-        err_code: SQLITE_ERROR,
-        description: CompactString::const_new("expected an array, but the value is not an array"),
-        on_error: crate::vdbe::insn::HaltAction::ABORT,
+        err_code: SQLITE_CONSTRAINT,
+        description: format!(
+            "array exceeds maximum element count for custom type transform ({MAX_ARRAY_LOOP_ELEMENTS})"
+        ),
+        on_error: None,
         description_reg: None,
     });
-    program.preassign_label_to_next_insn(is_array_label);
-    // array_agg of no elements is NULL, not an empty array.
-    program.emit_insn(Insn::IfNot {
-        reg: reg_count,
-        target_pc: done_label,
-        jump_if_null: false,
-    });
+    program.preassign_label_to_next_insn(ok_label);
+    // reg_idx is the 1-based array index for ArrayElement (PG convention)
     program.emit_insn(Insn::Integer {
         value: 1,
         dest: reg_idx,
     });
-    // A NULL accumulator starts a new array_agg.
-    program.emit_insn(Insn::Null {
-        dest: reg_acc,
-        dest_end: None,
+    // reg_offset is the 0-based offset for RegCopyOffset into the register block
+    let reg_offset = program.alloc_register();
+    program.emit_insn(Insn::Integer {
+        value: 0,
+        dest: reg_offset,
     });
 
-    let loop_start = program.allocate_label();
+    let loop_start = program.offset();
     let loop_end_label = program.allocate_label();
-    program.preassign_label_to_next_insn(loop_start);
+
     program.emit_insn(Insn::Gt {
         lhs: reg_idx,
-        rhs: reg_count,
+        rhs: reg_len,
         target_pc: loop_end_label,
         flags: CmpInsFlags::default(),
-        collation: CollationSeq::for_internal_values(),
+        collation: None,
     });
-    program.emit_insn(Insn::ArrayLeaf {
-        reg,
+
+    // Extract element from record blob (1-based index)
+    program.emit_insn(Insn::ArrayElement {
+        array_reg: reg,
         index_reg: reg_idx,
-        dest: reg_leaf,
+        dest: reg_elem,
     });
 
-    transform_leaf(program, reg_leaf)?;
+    // Apply per-element transform expression
+    emit_type_expr(
+        program,
+        transform_expr,
+        reg_elem,
+        reg_elem,
+        col,
+        type_def,
+        resolver,
+    )?;
 
-    let array_agg = AccumulatorFunc::Agg(AggFunc::ArrayAgg);
-    program.emit_insn(Insn::AggStep {
-        data: Box::new(AggStepData {
-            acc_reg: reg_acc,
-            col: reg_leaf,
-            delimiter: 0,
-            func: array_agg.clone(),
-            collation: CollationSeq::BINARY,
-            minmax_keeps_best_reg: None,
-        }),
+    // Store transformed element into contiguous register block at 0-based offset
+    program.emit_insn(Insn::RegCopyOffset {
+        src: reg_elem,
+        base: elem_base,
+        offset_reg: reg_offset,
     });
+
     program.emit_insn(Insn::AddImm {
         register: reg_idx,
+        value: 1,
+    });
+    program.emit_insn(Insn::AddImm {
+        register: reg_offset,
         value: 1,
     });
     program.emit_insn(Insn::Goto {
@@ -155,163 +110,96 @@ pub(crate) fn emit_array_leaf_loop(
     });
 
     program.preassign_label_to_next_insn(loop_end_label);
-    program.emit_insn(Insn::AggFinal {
-        register: reg_acc,
-        func: array_agg,
-        collation: None,
-    });
-    program.emit_insn(Insn::ArraySetLeaves {
-        reg,
-        leaves_reg: reg_acc,
+
+    // Rebuild the array blob from the contiguous register block in one pass
+    program.emit_insn(Insn::MakeArrayDynamic {
+        start_reg: elem_base,
+        count_reg: reg_len,
+        dest: reg,
     });
 
-    program.preassign_label_to_next_insn(done_label);
-    if let Some(label) = not_an_array_label {
-        program.preassign_label_to_next_insn(label);
-    }
     Ok(())
 }
 
-/// Emit bytecode that turns the array value in `reg` into what an array column
-/// `col` stores: parse text input, run the element type's ENCODE and COERCE on
-/// each leaf element, check each element against the type's storage type, and
-/// serialize to a native record-format BLOB.
-fn emit_array_encode(
+/// Emit bytecode to encode an array value: parse JSON text input, validate/coerce
+/// elements, and serialize to a native record-format BLOB.
+/// For custom element types with encode expressions, a per-element bytecode loop
+/// normalizes input to blob, applies encode per element, then rebuilds the blob.
+pub(super) fn emit_array_encode(
     program: &mut ProgramBuilder,
     reg: usize,
     col: &Column,
     resolver: &Resolver,
     table_name: &str,
 ) -> Result<()> {
-    let target = ArrayEncodeTarget::Column {
-        table_name: table_name.into(),
-        col_name: col.name.as_str().into(),
-    };
-    let resolved = resolve_array_element_type(col, resolver)?;
-    emit_array_encode_as(program, reg, col, resolved.as_ref(), resolver, target)
-}
+    if let Some(type_def) = resolver.schema().get_type_def_unchecked(&col.ty_str) {
+        if let Some(encode_expr) = type_def.encode() {
+            // Normalize input (text or blob) to blob with ANY affinity first
+            program.emit_insn(Insn::ArrayEncode {
+                data: Box::new(ArrayEncodeData {
+                    reg,
+                    element_affinity: Affinity::Blob,
+                    element_type: "ANY".into(),
+                    table_name: table_name.into(),
+                    col_name: col.name.as_deref().unwrap_or("").into(),
+                }),
+            });
 
-/// [emit_array_encode] for elements of the custom type `resolved`, or of the
-/// plain type `col.ty_str` when it is None, building an array for `target`.
-pub(super) fn emit_array_encode_as(
-    program: &mut ProgramBuilder,
-    reg: usize,
-    col: &Column,
-    resolved: Option<&crate::schema::ResolvedType>,
-    resolver: &Resolver,
-    target: ArrayEncodeTarget,
-) -> Result<()> {
-    if let Some(resolved) = resolved {
-        let dialect_converts_elements =
-            crate::translate::emitter::new_values::element_assignment_cast(
-                &ast::Expr::register(reg),
-                col,
-                resolver,
-            )?
-            .is_some();
-        if resolved.has_encode_or_coerce() || resolved.is_domain() || dialect_converts_elements {
-            emit_array_leaf_loop(
-                program,
-                reg,
-                ArrayInput::Text(&target),
-                |program, leaf_reg| {
-                    if let Some(converted) =
-                        crate::translate::emitter::new_values::element_assignment_cast(
-                            &ast::Expr::register(leaf_reg),
-                            col,
-                            resolver,
-                        )?
-                    {
-                        translate_expr_no_constant_opt(
-                            program,
-                            None,
-                            &converted,
-                            leaf_reg,
-                            resolver,
-                            NoConstantOptReason::RegisterReuse,
-                        )?;
-                    }
-                    emit_store_value(
-                        program,
-                        resolved,
-                        leaf_reg,
-                        Coerce::WithArgs(&col.ty_params),
-                        resolver,
-                    )?;
-                    if resolved.is_domain() {
-                        emit_element_domain_constraints(
-                            program, resolved, col, leaf_reg, resolver,
-                        )?;
-                    }
-                    Ok(())
-                },
-            )?;
+            emit_array_element_loop(program, reg, encode_expr, col, type_def, resolver)?;
         }
     }
 
-    // ArrayEncode: parse text → convert elements → serialize to record blob.
-    // A custom type's elements hold what its ENCODE returns, which is checked
-    // against the type's BASE, as for a column of the type.
-    let element_type: Arc<str> = resolved
-        .map_or(col.ty_str.as_str(), |resolved| resolved.primitive.as_str())
-        .to_uppercase()
-        .into();
-    // check_array_element_type refuses other names before code is emitted.
-    let element_kind = StrictType::named(&element_type).ok_or_else(|| {
-        LimboError::InternalError(format!(
-            "array elements of {target} have type {element_type}, which is not INTEGER, REAL, TEXT, BLOB or ANY"
-        ))
-    })?;
+    // ArrayEncode: parse JSON text → validate/coerce → serialize to record blob.
+    // For multi-dimensional arrays (e.g. INTEGER[][]), the outer array's elements
+    // are themselves arrays (blobs), so we use ANY/Blob for validation.
+    // Only 1-dimensional arrays validate elements against the declared base type.
+    let is_any = col.ty_str.eq_ignore_ascii_case("ANY");
+    let is_multidim = col.array_dimensions() > 1;
+    let col_name = col.name.as_deref().unwrap_or("");
+    let element_affinity = if is_any || is_multidim {
+        Affinity::Blob
+    } else {
+        Affinity::affinity(&col.ty_str)
+    };
+    let element_type = if is_any || is_multidim {
+        "ANY".into()
+    } else {
+        col.ty_str.to_uppercase().into()
+    };
     program.emit_insn(Insn::ArrayEncode {
         data: Box::new(ArrayEncodeData {
             reg,
+            element_affinity,
             element_type,
-            element_kind,
-            target,
+            table_name: table_name.into(),
+            col_name: col_name.into(),
         }),
     });
     Ok(())
 }
 
-/// Checks the stored array element in `leaf_reg` against the NOT NULL and
-/// CHECK constraints of its domain `resolved`, as a CAST to the domain does:
-/// the CHECKs see the element after DECODE. Each element of a `d[]` column is
-/// a value of domain `d`; the array itself is not, and may be NULL.
-fn emit_element_domain_constraints(
+/// Emit bytecode to decode an array value: convert record-format BLOB to JSON text.
+/// For base element types, this is a single ArrayDecode instruction.
+/// For custom element types with decode expressions, a per-element loop
+/// extracts elements via ArrayElement, applies decode, then rebuilds the blob.
+pub(crate) fn emit_array_decode(
     program: &mut ProgramBuilder,
-    resolved: &crate::schema::ResolvedType,
+    reg: usize,
     col: &Column,
-    leaf_reg: usize,
     resolver: &Resolver,
 ) -> Result<()> {
-    let element_type = ColumnCustomType {
-        type_def: Arc::clone(&resolved.chain[0]),
-        params: col.ty_params.to_vec(),
+    if let Some(type_def) = resolver.schema().get_type_def_unchecked(&col.ty_str) {
+        if let Some(decode_expr) = type_def.decode() {
+            emit_array_element_loop(program, reg, decode_expr, col, type_def, resolver)?;
+        }
     }
-    .type_name();
-    emit_domain_cast_constraints(program, resolved, &element_type, leaf_reg, resolver)
+
+    // Convert record blob to JSON text for display
+    program.emit_insn(Insn::ArrayDecode { reg });
+    Ok(())
 }
 
-/// The custom type of the elements of array column `col`, or None when they
-/// are of a plain type such as INTEGER, which has no ENCODE.
-fn resolve_array_element_type(
-    col: &Column,
-    resolver: &Resolver,
-) -> Result<Option<crate::schema::ResolvedType>> {
-    match resolver.schema().resolve_type_unchecked(&col.ty_str)? {
-        Some(resolved) => Ok(Some(resolved)),
-        None if crate::util::is_builtin_strict_type(&col.ty_str) => Ok(None),
-        // Schema::check_array_element_type refuses unknown element types when
-        // the column is created or altered.
-        None => Err(LimboError::InternalError(format!(
-            "array column {} has element type \"{}\", which is not a known type",
-            col.name.as_str(),
-            col.ty_str
-        ))),
-    }
-}
-
-/// Emit ENCODE and COERCE for columns with custom types in a contiguous register range.
+/// Emit encode expressions for columns with custom types in a contiguous register range.
 /// Used by INSERT, UPDATE, and UPSERT paths to encode values before TypeCheck.
 ///
 /// If `only_columns` is `Some`, only encode columns whose index is in the set.
@@ -337,11 +225,13 @@ pub(crate) fn emit_custom_type_encode_columns(
 
         // Handle array columns: encode input (text or blob) -> record blob for storage
         if col.is_array() {
+            let skip_label = program.allocate_label();
+            program.emit_insn(Insn::IsNull {
+                reg,
+                target_pc: skip_label,
+            });
             emit_array_encode(program, reg, col, resolver, table_name)?;
-            continue;
-        }
-        // The typer already converted the value to the column's type, so no custom type ENCODE.
-        if col.value_type().is_some() {
+            program.preassign_label_to_next_insn(skip_label);
             continue;
         }
 
@@ -349,18 +239,96 @@ pub(crate) fn emit_custom_type_encode_columns(
         if type_name.is_empty() {
             continue;
         }
-        // A plain type has no ENCODE; TypeCheck checks its values.
-        let Some(resolved) = resolver.schema().resolve_type_unchecked(type_name)? else {
+        let Ok(Some(resolved)) = resolver.schema().resolve_type_unchecked(type_name) else {
             continue;
         };
 
-        emit_store_value(
-            program,
-            &resolved,
+        // Check if any type in the chain has not_null — if so, don't skip NULLs
+        let any_not_null = resolved.chain.iter().any(|td| td.not_null);
+
+        let skip_label = if !any_not_null {
+            // Skip NULL values: jump over encode if NULL
+            let label = program.allocate_label();
+            program.emit_insn(Insn::IsNull {
+                reg,
+                target_pc: label,
+            });
+            Some(label)
+        } else {
+            None
+        };
+
+        // Apply encode for each type in the chain (child first, then parent)
+        for td in &resolved.chain {
+            if let Some(encode_expr) = td.encode() {
+                emit_type_expr(program, encode_expr, reg, reg, col, td, resolver)?;
+            }
+        }
+
+        if let Some(label) = skip_label {
+            program.preassign_label_to_next_insn(label);
+        }
+    }
+    Ok(())
+}
+
+/// Emit decode expressions for columns with custom types in a contiguous register range.
+/// Used by the UPSERT path to decode values that were read from disk (encoded) so that
+/// WHERE/SET expressions in DO UPDATE see user-facing values.
+///
+/// If `only_columns` is `Some`, only decode columns whose index is in the set.
+pub(crate) fn emit_custom_type_decode_columns(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    columns: &[Column],
+    start_reg: usize,
+    only_columns: Option<&ColumnMask>,
+    layout: &ColumnLayout,
+) -> Result<()> {
+    for (i, col) in columns.iter().enumerate() {
+        if let Some(filter) = only_columns {
+            if !filter.get(i) {
+                continue;
+            }
+        }
+
+        let reg = layout.to_register(start_reg, i);
+
+        // Handle array columns: decode record blob -> JSON text for display
+        if col.is_array() {
+            let skip_label = program.allocate_label();
+            program.emit_insn(Insn::IsNull {
+                reg,
+                target_pc: skip_label,
+            });
+            emit_array_decode(program, reg, col, resolver)?;
+            program.preassign_label_to_next_insn(skip_label);
+            continue;
+        }
+
+        let type_name = &col.ty_str;
+        if type_name.is_empty() {
+            continue;
+        }
+        let Ok(Some(resolved)) = resolver.schema().resolve_type_unchecked(type_name) else {
+            continue;
+        };
+
+        // Skip NULL values: jump over decode if NULL
+        let skip_label = program.allocate_label();
+        program.emit_insn(Insn::IsNull {
             reg,
-            Coerce::WithArgs(&col.ty_params),
-            resolver,
-        )?;
+            target_pc: skip_label,
+        });
+
+        // Apply decode in reverse order (parent/ancestor first, then child)
+        for td in resolved.chain.iter().rev() {
+            if let Some(decode_expr) = td.decode() {
+                emit_type_expr(program, decode_expr, reg, reg, col, td, resolver)?;
+            }
+        }
+
+        program.preassign_label_to_next_insn(skip_label);
     }
     Ok(())
 }
